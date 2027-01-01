@@ -160,14 +160,14 @@ def test_results_raises_runtime_gone_after_crash(tmp_path):
     try:
         with make_rt(tmp_path) as rt:
             rt.add_stream("cam-0", "fake://0")
+            # frames flow first, so the crash cannot win the race against them
+            assert any(isinstance(item, FrameResult) for item in rt.results(timeout_s=3.0))
             # second control line crashes the fake child
             with pytest.raises((RuntimeGone, TimeoutError)):
                 rt.remove_stream("cam-0", timeout_s=2.0)
-            got_frames = False
             with pytest.raises(RuntimeGone):
-                for item in rt.results(timeout_s=3.0):
-                    got_frames = isinstance(item, FrameResult) or got_frames
-            assert got_frames
+                for _ in rt.results(timeout_s=3.0):
+                    pass
     finally:
         restore_env(saved)
 

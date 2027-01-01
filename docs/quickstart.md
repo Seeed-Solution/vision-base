@@ -19,6 +19,13 @@ when you need it.
 
 - Docker, and an RTSP camera reachable from the container (or use a
   `synthetic://` stream URL to try things out without one).
+- The CPU base image, built once from a checkout of this repository. It is for
+  development and CI; devices use the published `vb-base-rk` and `vb-base-jetson`.
+
+```bash
+docker build -f docker/base-cpu.Dockerfile -t vb-base-cpu:local .
+```
+
 - A model file, downloaded into `./models/` next to your config:
 
 ```bash
@@ -54,7 +61,7 @@ Save this as `config.json` (the same file ships as
 Run it with one command:
 
 ```bash
-docker run --rm --network host -v "$PWD":/app -v "$PWD/models":/models:ro sensecraft-missionpack.seeed.cn/solution/vision-base-cpu:<semver> --config /app/config.json
+docker run --rm --network host -v "$PWD":/app -v "$PWD/models":/models:ro vb-base-cpu:local --config /app/config.json
 ```
 
 Watch the results:
@@ -77,7 +84,7 @@ directly in the standalone runtime, printing one JSON record per line to
 stdout (logs go to stderr):
 
 ```bash
-docker run --rm --network host -v "$PWD":/app -v "$PWD/models":/models:ro --entrypoint /opt/vb/bin/vb-runtime sensecraft-missionpack.seeed.cn/solution/vision-base-cpu:<semver> --standalone --config /app/config.json --output jsonl
+docker run --rm --network host -v "$PWD":/app -v "$PWD/models":/models:ro --entrypoint /opt/vb/bin/vb-runtime vb-base-cpu:local --standalone --config /app/config.json --output jsonl
 ```
 
 `--output mqtt` publishes straight to the broker instead, with no Python

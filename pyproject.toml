@@ -1,0 +1,20 @@
+# Development environment for this repository; nothing here is published.
+# The distribution is core-py/pyproject.toml.
+[project]
+name = "vision-base-dev"
+version = "0"
+requires-python = ">=3.11"
+dependencies = ["vision-base"]
+
+[dependency-groups]
+dev = ["pytest>=8", "jsonschema>=4.17,<5", "numpy>=1.24", "onnx>=1.16,<2"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+vision-base = { path = "core-py", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["core-py", "tests"]
+markers = ["native: needs VB_RUNTIME_BIN", "broker: needs a real MQTT broker (VB_TEST_BROKER=host:port)"]

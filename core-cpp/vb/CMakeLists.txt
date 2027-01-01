@@ -278,7 +278,7 @@ if(VB_TESTS)
     add_executable(test_tracker tests/test_tracker.cpp)
     target_link_libraries(test_tracker PRIVATE vb_core)
     add_test(NAME tracker COMMAND test_tracker
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../core-py/retail_core/tests/fixtures/tracker_sequence.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/tracker_sequence.json
         ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/tracker_generic.json)
 
     add_executable(test_analyzers tests/test_analyzers.cpp)
