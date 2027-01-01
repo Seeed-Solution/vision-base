@@ -7,6 +7,10 @@ entries stay there.
 
 ## Unreleased
 
+- `tools/vb_release.py register` needs `--tag` and writes it to the entry, after
+  checking that the registry resolves it to the verified image. An image verified
+  as `repo:tag@digest` can no longer be registered; use `repo@digest`.
+
 ## 0.2.1 (2027-01-01)
 
 First release from this repository. The runtime, the Python package and all

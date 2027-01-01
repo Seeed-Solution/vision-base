@@ -102,7 +102,8 @@ python3 tools/vb_release.py verify releases/v0.2.1/rk.json record.json --local a
 
 This result is acceptance without a push and can never be registered. After an
 approved push, repeat `verify` with `--published <repo>@<digest>` and then run
-`register`. Both need the same `app.tar`: the parent is read from its provenance,
+`register` with `--tag <tag>`, which prints the registry entry only if the
+registry resolves `<repo>:<tag>` to that digest. Both need the same `app.tar`: the parent is read from its provenance,
 never from the record, and the record must equal the copy `build` sealed in it.
 Nothing is signed, so keep the archive where only the build can write. No release manifest exists before the first release
 from this repository.
