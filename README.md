@@ -110,7 +110,8 @@ from this repository.
 ## Releases
 
 Tags are `vMAJOR.MINOR.PATCH`. The version is set in `vision_base/__init__.py`
-and `core-cpp/vb/include/vb/runtime.h`; CI checks that both match the tag. See
+and `core-cpp/vb/include/vb/runtime.h`, and CI checks that both match the tag;
+the test double `core-py/vision_base/tests/fake_runtime.py` repeats it. See
 [CHANGELOG.md](CHANGELOG.md), and [ORIGIN.md](ORIGIN.md) for the history before
 this repository.
 
