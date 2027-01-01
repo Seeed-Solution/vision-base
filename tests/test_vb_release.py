@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import vb_release as vr  # noqa: E402
 
-BASE_NAME, APP_NAME = "registry.test/vb-base-rk", "registry.test/app"
+BASE_NAME, APP_NAME, APP_TAG = "registry.test:5000/vb-base-rk", "registry.test:5000/team/app", "0.2.1-dddddddd"
 COMMIT, OTHER = "c" * 40, "registry.test/other"
 
 
@@ -60,7 +60,7 @@ def archive(path, parts, predicate):
 
 class FakeSources:
     def __init__(self):
-        self.images, self.merged = {}, {}
+        self.images, self.merged, self.tags = {}, {}, {}
 
     def base_manifest(self, path, commit):
         vr.need((path, commit) in self.merged, f"cannot read {path} at {commit}")
@@ -70,6 +70,10 @@ class FakeSources:
         ref = f"{name}@{digest(parts[0])}"
         self.images[ref] = vr.image_facts(digest(parts[0]), *parts)
         return ref
+
+    def tag_digest(self, ref):
+        vr.need(ref in self.tags, f"cannot read {ref}")
+        return self.tags[ref]
 
     def image(self, ref):
         vr.need(ref in self.images, f"cannot read {ref}")
@@ -122,13 +126,14 @@ class Case:
     def published(self, parts=None):
         return vr.verify(*self.files(), self.oci, self.sources, self.sources.push(APP_NAME, parts or self.app))
 
-    def register(self, verification=None):
+    def register(self, verification=None, tag=APP_TAG):
         if verification is None:            # what a published result for this record looks like
             record = self.files()[1]
             verification = {"schema": "vb.app-verification/1", "scope": "published", "registration_eligible": True,
                             "record_id": self.record["id"], "record_sha256": digest(record.read_bytes())[7:],
                             "config_digest": digest(self.app[1]), "image": self.sources.push(APP_NAME, self.app)}
-        return vr.register(*self.files(), self.oci, verification, self.sources)
+        self.sources.tags.setdefault(f"{APP_NAME}:{APP_TAG}", digest(self.app[0]))
+        return vr.register(*self.files(), self.oci, verification, tag, self.sources)
 
     def refused_everywhere(self, message):
         for step in (self.local, self.published, self.register):
@@ -157,9 +162,44 @@ def test_published_image_is_verified_and_registered(case):
     result = case.published()
     assert result["scope"] == "published" and result["registration_eligible"] is True
     assert case.register(result) == {digest(case.app[0]): {
-        "image_repo": APP_NAME, "provenance_status": "verified", "base_provenance": {
+        "image_repo": APP_NAME, "tag": APP_TAG, "provenance_status": "verified", "base_provenance": {
             "base_repo": "Seeed-Solution/vision-base", "base_commit": COMMIT,
             "base_image_digest": case.manifest["image"]["digest"], "build_record": "run-1"}}}
+
+
+def test_registered_tag_must_name_the_verified_image(case):
+    result = case.published()
+    refused("cannot read .*:9.9.9", case.register, result, "9.9.9")
+    case.sources.tags[f"{APP_NAME}:old"] = digest(b"older image")
+    refused("old is sha256:.* in the registry, not the verified", case.register, result, "old")
+    case.register(result)
+    case.sources.tags[f"{APP_NAME}:{APP_TAG}"] = digest(b"moved")     # the tag moved after a good registration
+    refused("not the verified", case.register, result)
+
+
+@pytest.mark.parametrize("tag", ["", " ", "1.0 ", "1.0\n", ".1", "-1", "a/b", "a:b", "版本", "a" * 129,
+                                 f"{APP_TAG}@{digest(b'x')}", f"{APP_NAME}:{APP_TAG}"])
+def test_bad_tag_is_refused_before_the_registry_is_asked(case, tag, monkeypatch):
+    monkeypatch.setattr(case.sources, "tag_digest", lambda ref: pytest.fail(f"asked for {ref}"))
+    refused("bad image tag", case.register, case.published(), tag)
+
+
+@pytest.mark.parametrize("tag", ["latest", "_x", "20270101-global", "a" * 128])
+def test_any_docker_tag_can_be_registered(case, tag):
+    case.sources.tags[f"{APP_NAME}:{tag}"] = digest(case.app[0])
+    assert case.register(case.published(), tag)[digest(case.app[0])]["tag"] == tag
+
+
+def test_repository_of_the_entry_has_no_tag(case):
+    ref = case.sources.push(f"{APP_NAME}:{APP_TAG}", case.app)
+    refused("already has a tag", case.register, vr.verify(*case.files(), case.oci, case.sources, ref))
+
+
+def test_tag_digest_hashes_what_the_registry_returns(monkeypatch):
+    sources, calls = vr.Sources(), []
+    monkeypatch.setattr(sources, "_read", lambda what, *command: calls.append(command) or b"raw manifest")
+    assert sources.tag_digest("r/app:1") == digest(b"raw manifest")
+    assert calls == [("docker", "buildx", "imagetools", "inspect", "r/app:1", "--raw")]
 
 
 def test_recompressed_push_is_tied_by_its_config(case):
@@ -362,8 +402,19 @@ def test_command_line_writes_nothing_when_refused(case, capsys):
     manifest, record = map(str, case.files())
     out = case.dir / "out.json"
     assert vr.main(["verify", manifest, record, "--local", str(case.oci), "--out", str(out)], case.sources) == 0
-    assert vr.main(["register", manifest, record, str(out), "--local", str(case.oci)], case.sources) == 1
+    register = ["register", manifest, record, str(out), "--local", str(case.oci)]
+    assert vr.main([*register, "--tag", APP_TAG], case.sources) == 1
     assert "REFUSED" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as missing:
+        vr.main(register, case.sources)
+    assert missing.value.code == 2 and "--tag" in capsys.readouterr().err
+    out.write_bytes(vr.dump(case.published()))
+    case.sources.tags[f"{APP_NAME}:{APP_TAG}"] = digest(case.app[0])
+    assert vr.main([*register, "--tag", APP_TAG], case.sources) == 0
+    assert json.loads(capsys.readouterr().out)[digest(case.app[0])]["tag"] == APP_TAG
+    assert vr.main([*register, "--tag", "other"], case.sources) == 1
+    output = capsys.readouterr()
+    assert output.out == "" and "REFUSED" in output.err
     out.unlink()
     case.record["id"] = "run-2"
     assert vr.main(["verify", *map(str, case.files()), "--local", str(case.oci), "--out", str(out)], case.sources) == 1

@@ -10,11 +10,13 @@ names the parent of the final stage -> build record -> verification.
   build    MANIFEST --id ID --base-arg ... --context DIR --dockerfile FILE --app NAME
            --app-commit SHA --manifest-ref PATH@SHA --oci OUT.tar --record OUT.json
   verify   MANIFEST RECORD --local OCI.tar [--published REPO@DIGEST] --out OUT.json
-  register MANIFEST RECORD VERIFICATION --local OCI.tar    print the image registry entry
+  register MANIFEST RECORD VERIFICATION --local OCI.tar --tag TAG
+                                                          print the image registry entry
 
 `build` never pushes; keep its archive, every later step reads the parent from it
 and never from the record, and compares the record with the copy sealed in it.  Without --published the result is local acceptance and
-can never be registered.  `register` repeats every check on the published image.
+can never be registered.  `register` repeats every check on the published image
+and asks the registry whether TAG names that same image, because tags can move.
 
 The provenance is not signed: it is as trustworthy as the builder and the place
 where the archive is kept.  Needs docker buildx with a builder that can export OCI
@@ -40,6 +42,7 @@ DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 TEXT = re.compile(r"\S(.*\S)?", re.S)
+TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")      # what Docker accepts
 PINNED = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 # Base images built from retail-vision; they can never be presented as vision-base builds.
 HISTORICAL_BASES = {
@@ -240,6 +243,9 @@ class Sources:
         need("config" in manifest, f"{ref} is an index; use the digest of the image itself")
         return image_facts(digest, manifest, json.loads(self._inspect(ref, "--format", "{{json .Image}}")))
 
+    def tag_digest(self, ref: str) -> str:
+        return "sha256:" + sha256(self._inspect(ref, "--raw"))
+
 
 # --- commands ---------------------------------------------------------------
 
@@ -303,14 +309,19 @@ def verify(manifest_path: Path, record_path: Path, local: Path, sources, publish
     return result | {"image": published}
 
 
-def register(manifest_path: Path, record_path: Path, local: Path, verification: dict, sources) -> dict:
+def register(manifest_path: Path, record_path: Path, local: Path, verification: dict, tag: str, sources) -> dict:
     need(verification.get("scope") == "published" and verification.get("registration_eligible") is True,
          "only a published verification can be registered")
     need(PINNED.fullmatch(str(verification.get("image"))), "the verification names no published image")
+    repo, digest = verification["image"].split("@")
+    need(":" not in repo.rpartition("/")[2], f"{repo} already has a tag; verify the image as repo@digest")
+    need(TAG.fullmatch(tag), f"bad image tag {tag!r}; give only the tag, without repository or digest")
     need(verify(manifest_path, record_path, local, sources, verification["image"]) == verification,
          "the verification does not match a fresh one")
-    manifest, (repo, digest) = load_manifest(manifest_path), verification["image"].split("@")
-    return {digest: {"image_repo": repo, "provenance_status": "verified", "base_provenance": {
+    found = sources.tag_digest(f"{repo}:{tag}")
+    need(found == digest, f"{repo}:{tag} is {found} in the registry, not the verified {digest}")
+    manifest = load_manifest(manifest_path)
+    return {digest: {"image_repo": repo, "tag": tag, "provenance_status": "verified", "base_provenance": {
         name.removeprefix(LABEL): value for name, value in labels(manifest, verification["record_id"]).items()}}}
 
 
@@ -335,6 +346,7 @@ def main(argv: list[str] | None = None, sources=None) -> int:
             sub.add_argument("--out", type=Path, required=True)
         elif name == "register":
             sub.add_argument("verification", type=Path)
+            sub.add_argument("--tag", required=True)
     args = parser.parse_args(argv)
     sources = sources or Sources()
     try:
@@ -343,7 +355,7 @@ def main(argv: list[str] | None = None, sources=None) -> int:
             return 0
         if args.command == "register":
             verification = json.loads(args.verification.read_bytes())
-            print(json.dumps(register(args.manifest, args.record, args.local, verification, sources), indent=2))
+            print(json.dumps(register(args.manifest, args.record, args.local, verification, args.tag, sources), indent=2))
             return 0
         result = build(args.manifest, args, sources) if args.command == "build" else verify(
             args.manifest, args.record, args.local, sources, args.published)
