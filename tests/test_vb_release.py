@@ -368,3 +368,18 @@ def test_command_line_writes_nothing_when_refused(case, capsys):
     case.record["id"] = "run-2"
     assert vr.main(["verify", *map(str, case.files()), "--local", str(case.oci), "--out", str(out)], case.sources) == 1
     assert not out.exists()
+
+
+def test_the_released_0_2_1_manifests_are_valid_and_distinct():
+    folder = Path(vr.__file__).resolve().parents[1] / "releases/v0.2.1"
+    found = {path.stem: vr.load_manifest(path) for path in folder.glob("*.json")}
+    assert set(found) == {"rk", "jetson"}
+    for target, manifest in found.items():
+        image, source = manifest["image"], manifest["source"]
+        assert manifest["target"] == target and source["tag"] == folder.name
+        assert image["repo"].endswith(f"/vb-base-{target}") and image["tag"] == f"0.2.1-{source['commit'][:8]}"
+        assert manifest["runtime"]["version"].split()[0] == "0.2.1"
+    rk, jetson = found["rk"], found["jetson"]
+    assert rk["source"]["commit"] == jetson["source"]["commit"]
+    digests = [m["image"][name] for m in (rk, jetson) for name in ("digest", "config_digest")]
+    assert len(set(digests)) == 4 and rk["runtime"]["sha256"] != jetson["runtime"]["sha256"]

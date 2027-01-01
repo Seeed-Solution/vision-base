@@ -1,0 +1,34 @@
+{
+  "schema": "vb.base-release/1",
+  "target": "jetson",
+  "platform": "linux/arm64",
+  "image": {
+    "repo": "sensecraft-missionpack.seeed.cn/solution/vb-base-jetson",
+    "tag": "0.2.1-856f12c5",
+    "digest": "sha256:05b5e2f724e57d93d7313f3d58f1babb5a84d544aca2265e24cc165c0aedcfc7",
+    "config_digest": "sha256:e4445fbc623fe227d2ab6eb898ed261247a08ccfee561bdf65952a77f6278997"
+  },
+  "source": {
+    "repo": "Seeed-Solution/vision-base",
+    "commit": "856f12c51eef1337e23a2f375f95ce9f3394180c",
+    "tag": "v0.2.1",
+    "dockerfile_sha256": "1fe796fc922f2f29cfc7d4cae2a785837ee6ac0934bd2a27c50b7234d8221905"
+  },
+  "system_image": "docker.m.daocloud.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02",
+  "runtime": {
+    "sha256": "6d942084a2c8457327edd3d35a4df210f70ebce7240b3ebf99954ab86a857322",
+    "version": "0.2.1 tls:on"
+  },
+  "acceptance": {
+    "device": "Jetson Orin Nano 8GB, L4T R36.4.3",
+    "steps": "file:// MP4 loop with MQTT, 5 RTSP H.264 cold starts without in-band SPS/PPS (3 joined on a non-IDR frame), /healthz, clean stop, ctest; after publication: every blob re-read from the registry and hashed, file:// smoke run by registry digest",
+    "result": "pass; ctest 37/38, offline fails on the JetPack host because nvv4l2decoder outranks avdec_h264 and passes with the NVIDIA GStreamer plugins hidden"
+  },
+  "sdk": {
+    "l4t": "R36.4.3",
+    "cuda": "12.6.68",
+    "tensorrt": "10.3.0.30",
+    "build_command": "cmake -S core-cpp/vb -B build/trt -G Ninja -DCMAKE_BUILD_TYPE=Release -DVB_BACKENDS=trt -DVB_WITH_GST=ON -DVB_WITH_JPEG=ON -DVB_WITH_TLS=ON -DCMAKE_CUDA_ARCHITECTURES=87 && cmake --build build/trt",
+    "artifact_image": "sha256:f3bfd207d4295f5951b002aa14a46b8a0ab4b86584a548f4833a09dbb3b210f8"
+  }
+}
