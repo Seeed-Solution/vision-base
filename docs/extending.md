@@ -181,7 +181,7 @@ Use `vb::Tracker`, `vb::create_analyzer`, `vb::LetterboxGeom`,
 `vb::wire_encode/decode` and `vb::make_decoder` for pure decision logic
 embedded in your own loop (no capture, no inference). A complete example
 ships in `examples/embed_cpp/`. The C++ API is an internal, changeable
-surface — embed against a pinned `vision-base-v<semver>` tag.
+surface — embed against a pinned `v<semver>` tag.
 
 ### d) Configuration-only mode
 

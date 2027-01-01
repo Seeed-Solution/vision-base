@@ -1,8 +1,19 @@
 # Changelog
 
+Entries up to and including 0.2.0 were written in
+[retail-vision](https://github.com/Seeed-Solution/retail-vision), where this code
+lived until it moved here; see [ORIGIN.md](ORIGIN.md). Its retail and dashboard
+entries stay there.
+
 ## Unreleased
 
-### vision-base
+- The repository builds and tests on its own: the tracker fixture is part of
+  `contracts/fixtures/vb`, and no test reads another checkout.
+- Added `tools/vb_release.py`: proves which base image an app image was built
+  from, for local acceptance and for registration.
+- Release tags are now `vMAJOR.MINOR.PATCH`.
+
+## 0.2.0
 
 - **`vb::Analyzer` vtable layout (`core-cpp/vb/include/vb/analyzer.h`)**:
   moved `set_stage2_available()` and `text_vote_dedup_count()` after
@@ -54,52 +65,6 @@
   Jetson and Rockchip pipelines (RTSP, `file://` and offline) now set
   `config-interval=-1` on `h264parse`/`h265parse`, so SPS/PPS(/VPS) precede
   every IDR. Joining such a stream mid-GOP left `nvv4l2decoder` without output.
-
-### retail_core 0.2.1
-
-- The MPP sources (`video_mpp.py`, `native.py`) repeat the parameter sets before
-  every IDR in the same way.
-- **`retail_core.native.NativeVideoSource`**: newest frame at the original
-  resolution (BGR), decoded by Rockchip MPP or OpenCV/FFmpeg. A lost stream is
-  reopened with the same decoder; only a decoder that does not work triggers the
-  fallback, and `status()` reports the decoder in use and the reason.
-- `NativeVideoSource` falls back to the CPU when MPP fails to initialise. It
-  used to treat that as a lost stream and reconnect forever.
-- `gstreamer_mpp` moved from `backends/rknn/video_mpp.py` to
-  `retail_core/video_mpp.py`, so the package can be installed without the
-  top-level `backends` package. `backends.rknn` still registers it.
-- Stream credentials no longer appear in logs, status or error messages of the
-  Python video sources; URLs are reduced to scheme and host.
-- `numpy` is now a declared dependency.
-- **Entry line**: a person counts once the foot point has been on the other side
-  for 0.2 s. Standing on the line, or a box cut short for a frame or two, no
-  longer counts again and again, and a person hidden while crossing is still
-  counted. The rule is the one `line_cross` uses, plus the 0.2 s; new tracker
-  options `line_band`, `line_confirm_s` and `line_coast_s`.
-- **Entry line direction in Python (Rockchip, Jetson)**: entries and exits were
-  swapped compared with the C++ detectors for the same line. They now agree: with
-  `ab_in: true`, crossing from the left of a->b to the right is an entry. **If you
-  set an `entry_line` on Rockchip or Jetson, invert `ab_in`** to keep the numbers
-  you have now.
-- **Speed**: measured over 0.2 s instead of from one frame to the next, and over
-  the real time when a person is missed for some frames. The peaks are gone and
-  `speed_m_s` is closer to the real walking speed at every frame rate.
-  `vel_alpha` is now the weight of one 0.2 s sample (default 0.5, was 0.08 per
-  frame); new option `vel_sample_s`.
-- Track ids, dwell states and `entry_count` without an entry line change as a
-  result. Do not compare values from before and after the update.
-- **Lost streams**: the Python detectors reconnect with the same decoder instead
-  of exiting, so `entry_count` keeps running and Rockchip boards do not fall back
-  to CPU decoding after an outage. People not seen for 15 s are forgotten
-  (`max_lost_s`).
-
-### Backend
-
-- **"Entries Today"** showed the highest running total of the UTC day, which
-  included earlier days and dropped everything before a restart. It now adds up
-  the steps since local midnight and handles restarts. Set `SITE_TIMEZONE` for the
-  backend (for example `Asia/Shanghai`); without it the browser's zone is used.
-  Data already in InfluxDB is shown correctly too, up to the 7 days it is kept.
 
 ### Fixes
 

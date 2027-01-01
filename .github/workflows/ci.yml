@@ -1,0 +1,174 @@
+name: ci
+
+# Everything runs on a plain x86 runner. The Rockchip, Jetson and Hailo backends
+# need their hardware and are checked on devices before a release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  native-python:
+    name: native-python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      # GStreamer dev/runtime packages mirror docker/base-cpu.Dockerfile: the
+      # build stage needs the headers, the test stage needs the plugins the
+      # frame source actually instantiates.
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config build-essential ffmpeg \
+            libturbojpeg0-dev libssl-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools
+
+      - name: ONNX Runtime 1.20.1 (x64, sha256 pinned)
+        run: |
+          curl -fsSL -o /tmp/ort.tgz \
+            https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz
+          echo "67db4dc1561f1e3fd42e619575c82c601ef89849afc7ea85a003abbac1a1a105  /tmp/ort.tgz" | sha256sum -c -
+          sudo mkdir -p /opt/onnxruntime
+          sudo tar -xzf /tmp/ort.tgz -C /opt/onnxruntime --strip-components=1
+
+      # VB_BUILD_CPU (spec §8): native core + cpu backend + C ABI, tests on.
+      # Sync uv first so CTest stage2_runtime can invoke `uv run --no-sync`
+      # without returning 77. Also build no-TLS binary for negative TLS tests.
+      - name: Sync Python env
+        run: uv sync
+
+      - name: Native build (TLS + C ABI + CPU + GST + JPEG) + ctest
+        run: |
+          set -o pipefail
+          cmake -S core-cpp/vb -B build/vb -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DVB_BACKENDS="cpu" -DVB_BUILD_C_API=ON -DVB_WITH_GST=ON \
+            -DVB_WITH_JPEG=ON -DVB_WITH_TLS=ON -DVB_TESTS=ON \
+            -DORT_ROOT=/opt/onnxruntime
+          cmake --build build/vb -j"$(nproc)"
+          ctest --test-dir build/vb -N > build/vb/ctest_list.txt
+          ctest --test-dir build/vb -V --output-junit "$PWD/build/vb/ctest.xml" | tee build/vb/ctest.log
+          uv run python tools/check_zero_skip.py \
+            --ctest-list build/vb/ctest_list.txt \
+            --ctest-log build/vb/ctest.log \
+            --ctest-xml build/vb/ctest.xml \
+            --require-marker "snapshot: crop bounds enforced"
+
+      - name: Native build (no-TLS)
+        run: |
+          cmake -S core-cpp/vb -B build/notls -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DVB_BACKENDS="" -DVB_WITH_TLS=OFF -DVB_WITH_GST=OFF \
+            -DVB_WITH_JPEG=OFF -DVB_TESTS=OFF
+          cmake --build build/notls --target vb-runtime -j"$(nproc)"
+
+      # Every optional test gets what it needs, so a skip is a failure.
+      - name: Python tests (portable zero-skip + real broker)
+        env:
+          VB_RUNTIME_BIN: ${{ github.workspace }}/build/vb/vb-runtime
+          VB_RUNTIME_BIN_NOTLS: ${{ github.workspace }}/build/notls/vb-runtime
+          VB_ALGO_C_LIB: ${{ github.workspace }}/build/vb/libvb_algo_c.so
+          VB_STAGE2_RUNTIME_BIN: ${{ github.workspace }}/build/vb/vb-runtime
+          VB_TEST_BROKER: 127.0.0.1:18839
+        run: |
+          docker run --rm -d --name ci-mosq -p 127.0.0.1:18839:1883 \
+            eclipse-mosquitto:2.0 mosquitto -c /mosquitto-no-auth.conf
+          trap 'docker rm -f ci-mosq >/dev/null 2>&1 || true' EXIT
+          python3 -c 'import socket, time
+          for _ in range(50):
+              try:
+                  with socket.create_connection(("127.0.0.1", 18839), 0.2):
+                      break
+              except OSError:
+                  time.sleep(0.1)
+          else:
+              raise SystemExit("mosquitto did not become ready")'
+          uv run --with opencv-python-headless pytest -v --junitxml=build/pytest.xml
+          uv run python tools/check_zero_skip.py --pytest-xml build/pytest.xml
+
+      # §6.14.2: within a base major the external surface may only grow.
+      - name: Stable surface check
+        run: |
+          uv run python tools/vb_stable_surface.py --check
+          git fetch --no-tags --depth=1 origin 1d2ed7161e196ef0a381b2765bd0276830ada637
+          uv run python tools/check_frozen_surface.py build/vb/libvb_algo_c.so.1
+
+      # §10.5 ① static guard: no per-frame computation in the Python layer.
+      - name: Hot-path lint
+        run: uv run python tools/vb_hotpath_lint.py --mode core core-py/vision_base
+
+  contract:
+    name: contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+
+      # Both directions: a validator that accepts everything is worthless.
+      - name: Schemas parse, valid samples pass, invalid samples fail
+        run: |
+          set -euo pipefail
+          uv sync
+          uv run python -c "
+          import json, pathlib, jsonschema
+          for path in sorted(pathlib.Path('contracts').glob('*.schema.json')):
+              jsonschema.Draft202012Validator.check_schema(json.loads(path.read_text()))"
+          uv run pytest tests/test_frozen_contracts.py --junitxml=build/contract.xml
+          uv run python tools/check_zero_skip.py --pytest-xml build/contract.xml
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+
+      - name: The wheel works alone and matches the runtime
+        run: |
+          set -euo pipefail
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist" core-py
+          uv venv "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP"/dist/*.whl
+          cmake -S core-cpp/vb -B build/version -DCMAKE_BUILD_TYPE=Release -DVB_BACKENDS="" \
+            -DVB_TESTS=OFF -DVB_BUILD_C_API=OFF -DVB_WITH_TLS=OFF
+          cmake --build build/version --target vb-runtime -j"$(nproc)"
+          runtime=$(build/version/vb-runtime --version | cut -d' ' -f1)
+          cd "$RUNNER_TEMP"
+          package=$(venv/bin/python -I -c "
+          import vision_base, vision_base.supervisor, vision_base.embed
+          assert 'site-packages' in vision_base.__file__
+          print(vision_base.__version__)")
+          echo "package $package, runtime $runtime"
+          test "$package" = "$runtime"
+          echo "VERSION=$package" >> "$GITHUB_ENV"
+
+      - name: The tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: test "$GITHUB_REF_NAME" = "v$VERSION"
+
+  image-cpu:
+    name: image-cpu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the CPU base and the echo app
+        run: |
+          docker build -f docker/base-cpu.Dockerfile -t vb-base-cpu:ci .
+          docker build -f docker/app-echo.Dockerfile --build-arg BASE=vb-base-cpu:ci -t vb-echo:ci .
+
+      - name: Frames from synthetic:// with and without Python
+        run: bash docker/smoke-echo.sh vb-echo:ci
+
+  boundary:
+    name: boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No dependency on application code
+        run: python3 tools/check_boundary.py
