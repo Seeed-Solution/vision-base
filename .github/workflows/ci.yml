@@ -98,6 +98,10 @@ jobs:
           git fetch --no-tags --depth=1 origin 1d2ed7161e196ef0a381b2765bd0276830ada637
           uv run python tools/check_frozen_surface.py build/vb/libvb_algo_c.so.1
 
+      # Uses the 0.2.0 sources fetched in the previous step.
+      - name: Compatibility with 0.2.0
+        run: uv run python tools/check_compat.py build/vb
+
       # §10.5 ① static guard: no per-frame computation in the Python layer.
       - name: Hot-path lint
         run: uv run python tools/vb_hotpath_lint.py --mode core core-py/vision_base

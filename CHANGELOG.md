@@ -7,6 +7,15 @@ entries stay there.
 
 ## Unreleased
 
+## 0.2.1 (2027-01-01)
+
+First release from this repository. The runtime, the Python package and all
+interfaces behave as in 0.2.0.
+
+- 0.2.0 and 0.2.1 can be mixed: `vision_base` with `vb-runtime`, and C programs
+  with `libvb_algo_c.so.1`. `find_package(vb 0.2.0)` accepts 0.2.1;
+  `find_package(vb 0.2.0 EXACT)` does not. C++ code must be recompiled, as for
+  every release. `tools/check_compat.py` checks this against the real 0.2.0.
 - The repository builds and tests on its own: the tracker fixture is part of
   `contracts/fixtures/vb`, and no test reads another checkout.
 - Added `tools/vb_release.py`: proves which base image an app image was built
