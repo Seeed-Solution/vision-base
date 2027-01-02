@@ -6,6 +6,7 @@ per-byte loops over buffers — spec §10.5①).
 from __future__ import annotations
 
 import json
+import math
 import struct
 from typing import Any
 
@@ -24,10 +25,12 @@ class WireError(Exception):
 HEADER = struct.Struct("<4sI")  # char[4] magic + u32 body_len (excludes header)
 # VBR1 fixed part: stream_index, seq, wall_ms, src_w/h, model_w/h, scale/pads,
 # align, kpt_per_det, n_det, inference_ms, queue_delay_ms, attr_per_det,
-# reserved u8, reserved u16.
+# flags u8 (bit 0: extension tail), reserved u16.
 _BODY = struct.Struct("<IQd4i3fBBHffBBH")
 _DET = struct.Struct("<5fiI")          # cx, cy, w, h, score, class_id, track_id
 _KPT = struct.Struct("<3f")
+_EXT = struct.Struct("<dHH")           # monotonic_ms, n, dim
+_EXT_ITEM = struct.Struct("<HH")       # det_index, reserved; then dim x f32
 # VBT1 fixed part (spec §6.12): stream_index, seq, wall_ms, src/model w/h,
 # scale/pads, u8 align + 3 reserved, u16 n_tensors + u16 reserved.
 _TBODY = struct.Struct("<IQd4i3fB3xHH")
@@ -61,7 +64,7 @@ def decode_result(body: bytes, attr_names: tuple[str, ...] | list[str] = ()) -> 
         raise WireError(f"truncated VBR1 body: {len(body)} < {_BODY.size}")
     (stream_index, seq, wall_ms, src_w, src_h, model_w, model_h,
      scale, pad_x, pad_y, align, kpt_per_det, n_det,
-     inference_ms, queue_delay_ms, attr_per_det, _r1, _r2) = _BODY.unpack_from(body, 0)
+     inference_ms, queue_delay_ms, attr_per_det, flags, _r2) = _BODY.unpack_from(body, 0)
     offset = _BODY.size
     need = n_det * (_DET.size + kpt_per_det * _KPT.size + attr_per_det * 4)
     if len(body) - offset < need:
@@ -73,7 +76,7 @@ def decode_result(body: bytes, attr_names: tuple[str, ...] | list[str] = ()) -> 
         detections.append({
             "cx": cx, "cy": cy, "w": w, "h": h, "score": score,
             "class_id": class_id, "track_id": track_id,
-            "keypoints": [], "attrs": [],
+            "keypoints": [], "attrs": [], "embedding": b"",
         })
     # layout: all detections, then all keypoints, then all attrs (spec §6.3)
     for d in detections:
@@ -84,6 +87,10 @@ def decode_result(body: bytes, attr_names: tuple[str, ...] | list[str] = ()) -> 
         if attr_per_det:
             d["attrs"] = list(struct.unpack_from(f"<{attr_per_det}f", body, offset))
             offset += attr_per_det * 4
+    # Any other flag means a layout this version does not know: keep the
+    # detections and ignore the rest of the body.
+    monotonic_ms = (_decode_extension(body, offset, detections)
+                    if flags == 1 else None)
     return {
         "stream_index": stream_index,
         "seq": seq,
@@ -93,7 +100,33 @@ def decode_result(body: bytes, attr_names: tuple[str, ...] | list[str] = ()) -> 
         "inference_ms": inference_ms,
         "queue_delay_ms": queue_delay_ms,
         "detections": detections,
+        "monotonic_ms": monotonic_ms,
     }
+
+
+def _decode_extension(body: bytes, offset: int, detections: list[dict]) -> float:
+    """Check the whole VBR1 extension tail, then attach its embeddings."""
+    if len(body) - offset < _EXT.size:
+        raise WireError("truncated VBR1 extension")
+    monotonic_ms, n, dim = _EXT.unpack_from(body, offset)
+    offset += _EXT.size
+    if not 1 <= dim <= 2048 or n > min(len(detections), 16):
+        raise WireError(f"bad VBR1 extension: n={n} dim={dim}")
+    if len(body) - offset != n * (_EXT_ITEM.size + 4 * dim):
+        raise WireError("VBR1 extension length mismatch")
+    if not math.isfinite(monotonic_ms) or monotonic_ms < 0:
+        raise WireError("bad VBR1 monotonic_ms")
+    vectors: dict[int, bytes] = {}
+    for _ in range(n):
+        index, reserved = _EXT_ITEM.unpack_from(body, offset)
+        offset += _EXT_ITEM.size
+        if reserved or index >= len(detections) or index in vectors:
+            raise WireError(f"bad VBR1 embedding entry for detection {index}")
+        vectors[index] = body[offset:offset + 4 * dim]
+        offset += 4 * dim
+    for index, vector in vectors.items():
+        detections[index]["embedding"] = vector
+    return monotonic_ms
 
 
 def decode_event(body: bytes) -> dict[str, Any]:

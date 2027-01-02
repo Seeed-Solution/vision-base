@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import pathlib
 import queue
 import signal
 import socket
@@ -728,3 +729,34 @@ def test_a_forked_process_gets_its_own_spawner():
     assert os.waitstatus_to_exitcode(done[1]) == 0
     assert client.proc.poll() is None                   # ours is not affected
     client.stop()
+
+
+def test_extension_reaches_the_public_types_and_bad_frames_are_skipped():
+    """A malformed tail drops that frame only. The capture clock is independent
+    of wall_ms, and a vector never shows up in repr()."""
+    fixture = (pathlib.Path(__file__).resolve().parents[3]
+               / "contracts/fixtures/vb/wire_case4.bin").read_bytes()
+    body = fixture[8:-52]                                   # without its tail
+    plain = bytearray(wire.HEADER.pack(wire.MAGIC_FRAME, len(body)) + body)
+    plain[69] = 0
+    tail = len(fixture) - 52
+    frames = []
+    client = make_client(on_frame=lambda idx, res: frames.append(res))
+    client._sock, peer = socket.socketpair()
+    with peer:
+        for wall_ms, mono_ms in ((9000.0, 1000.0), (4000.0, 1040.0),
+                                 (9000.0, -1.0), (14000.0, 1080.0)):
+            record = bytearray(fixture)
+            struct.pack_into("<d", record, 20, wall_ms)
+            struct.pack_into("<d", record, tail, mono_ms)
+            peer.sendall(record)
+        peer.sendall(plain)
+    client._read_loop()
+    assert [f.monotonic_ms for f in frames] == [1000.0, 1040.0, 1080.0, None]
+    assert [f.wall_ms for f in frames[:3]] == [9000.0, 4000.0, 14000.0]
+    assert [struct.unpack("<4f", d.embedding) if d.embedding else None
+            for d in frames[0].detections] == \
+        [(1.0, 0.0, 0.0, 0.0), None, (0.5, -0.5, 0.5, -0.5)]
+    assert all(d.embedding == b"" for d in frames[3].detections)
+    assert "embedding" not in repr(frames[0])
+    assert repr(frames[0].detections[0].embedding) not in repr(frames[0])

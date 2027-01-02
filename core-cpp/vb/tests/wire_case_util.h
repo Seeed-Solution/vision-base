@@ -58,6 +58,13 @@ inline WireFrameRec wire_frame_from_case_json(const Json& j) {
         }
         for (const auto& a : d.at("attrs")) r.attrs.push_back(a.get<float>());
     }
+    if (j.contains("monotonic_ms")) {
+        r.monotonic_ms = j.at("monotonic_ms").get<double>();
+        r.embedding_dim = j.at("embedding_dim").get<int>();
+        for (const auto& e : j.at("embeddings"))
+            r.embeddings.push_back({e.at("det_index").get<size_t>(),
+                                    e.at("values").get<std::vector<float>>()});
+    }
     return r;
 }
 

@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
     check_case(fixtures + "/wire_case1");
     check_case(fixtures + "/wire_case2");
     check_case(fixtures + "/wire_case3");
+    check_case(fixtures + "/wire_case4");
 
     // VBE1 / VBC1 framing: 8-byte header + verbatim UTF-8 JSON body.
     {
@@ -152,6 +153,60 @@ int main(int argc, char** argv) {
         CHECK(vb::wire_encode_vbr1(r, enc2, &err));
         CHECK(err.empty());
         CHECK(enc2 == enc);
+    }
+
+    // Body limit: exactly 16 MiB encodes, one detection more does not.
+    {
+        vb::WireFrameRec r;
+        r.attr_per_det = 107;
+        r.dets.resize(36792);
+        r.attrs.resize(size_t(36792) * 107);
+        std::vector<uint8_t> enc;
+        std::string err;
+        CHECK(vb::wire_encode_vbr1(r, enc, &err));
+        CHECK(enc.size() == 8 + vb::kMaxVbr1Body);
+        r.dets.resize(36793);
+        r.attrs.resize(size_t(36793) * 107);
+        enc.assign(3, 7);
+        CHECK(!vb::wire_encode_vbr1(r, enc, &err));
+        CHECK(enc == std::vector<uint8_t>(3, 7) && !err.empty());
+    }
+
+    // Extension tail: sizes, the n = 0 form, and every refusal.
+    {
+        vb::WireFrameRec ok;
+        ok.dets.resize(3);
+        ok.monotonic_ms = 1.5;
+        ok.embedding_dim = 256;
+        std::vector<uint8_t> enc;
+        CHECK(vb::wire_encode_vbr1(ok, enc));
+        CHECK(enc.size() == 8 + 64 + 3 * 28 + 12 && enc[69] == 1);
+        ok.embeddings = {{2, std::vector<float>(256, 0.5f)}};
+        enc.clear();
+        CHECK(vb::wire_encode_vbr1(ok, enc));
+        CHECK(enc.size() == 8 + 64 + 3 * 28 + 1040);
+        ok.embeddings.push_back({0, std::vector<float>(256, 0.25f)});
+        auto refused = [&](auto edit) {
+            vb::WireFrameRec r = ok;
+            edit(r);
+            std::vector<uint8_t> out;
+            std::string err;
+            return !vb::wire_encode_vbr1(r, out, &err) && out.empty() && !err.empty();
+        };
+        CHECK(!refused([](auto&) {}));
+        CHECK(refused([](auto& r) { r.embeddings[1].det_index = 2; }));
+        CHECK(refused([](auto& r) { r.embeddings[1].det_index = 3; }));
+        CHECK(refused([](auto& r) { r.embeddings[1].values.pop_back(); }));
+        CHECK(refused([](auto& r) { r.embeddings.clear(); r.embedding_dim = 0; }));
+        CHECK(refused([](auto& r) { r.embeddings.clear(); r.embedding_dim = 2049; }));
+        CHECK(refused([](auto& r) { r.monotonic_ms = std::nan(""); }));
+        CHECK(refused([](auto& r) { r.monotonic_ms = -1.0; }));
+        CHECK(refused([](auto& r) { r.monotonic_ms.reset(); }));
+        CHECK(refused([](auto& r) {
+            r.dets.resize(20);
+            r.embeddings.clear();
+            for (size_t i = 0; i < 17; ++i) r.embeddings.push_back({i, std::vector<float>(256)});
+        }));
     }
 
     std::printf("wire: all checks passed\n");

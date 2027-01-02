@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,14 @@ struct WireDet {
     float cx = 0, cy = 0, w = 0, h = 0, score = 0;
     int32_t class_id = 0;
     uint32_t track_id = 0;
+};
+
+// VBR1 body limit, the same as vision_base.runtime_client.MAX_FRAME_BODY.
+constexpr size_t kMaxVbr1Body = 16u * 1024u * 1024u;
+
+struct WireEmbedding {
+    size_t det_index = 0;  // position in WireFrameRec::dets
+    std::vector<float> values;
 };
 
 struct WireFrameRec {
@@ -32,6 +41,10 @@ struct WireFrameRec {
     std::vector<WireDet> dets;
     std::vector<float> kpts;   // n_det * kpt_per_det * 3 (x, y, conf)
     std::vector<float> attrs;  // n_det * attr_per_det
+    // Extension tail, sent when monotonic_ms is set, even without embeddings.
+    std::optional<double> monotonic_ms;
+    int embedding_dim = 0;
+    std::vector<WireEmbedding> embeddings;
 };
 
 // VBR1: append the full record (header + body) to out. Returns false and
@@ -39,7 +52,8 @@ struct WireFrameRec {
 // 65535 detections, or a keypoint/attribute vector whose length disagrees with
 // n_det * kpt_per_det * 3 / n_det * attr_per_det. The counts in the header are
 // never narrowed, because a truncated n_det would leave the reader parsing
-// payload bytes as the next IPC record. err, when given, receives the reason;
+// payload bytes as the next IPC record. An invalid extension and a body above
+// kMaxVbr1Body are refused the same way. err, when given, receives the reason;
 // callers that must not drop a frame silently should pass it.
 bool wire_encode_vbr1(const WireFrameRec& r, std::vector<uint8_t>& out,
                       std::string* err = nullptr);

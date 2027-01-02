@@ -1,0 +1,29 @@
+{
+ "magic": "VBR1",
+ "note": "3 detections, 1 keypoint and 1 attr each, extension tail with 2 embeddings out of order; detection 1 has none",
+ "attr_names": ["demo.a"],
+ "stream_index": 4,
+ "seq": 77,
+ "wall_ms": 1790000007777.5,
+ "src_w": 1280,
+ "src_h": 720,
+ "model_w": 640,
+ "model_h": 640,
+ "scale": 0.5,
+ "pad_x": 0.0,
+ "pad_y": 140.0,
+ "align": 0,
+ "inference_ms": 7.25,
+ "queue_delay_ms": 1.5,
+ "detections": [
+  {"cx": 0.25, "cy": 0.5, "w": 0.125, "h": 0.5, "score": 0.875, "class_id": 0, "track_id": 5, "keypoints": [[0.25, 0.375, 0.75]], "attrs": [1.5]},
+  {"cx": 0.5, "cy": 0.5, "w": 0.125, "h": 0.5, "score": 0.75, "class_id": 0, "track_id": 6, "keypoints": [[0.5, 0.375, 0.5]], "attrs": [-2.0]},
+  {"cx": 0.75, "cy": 0.5, "w": 0.125, "h": 0.5, "score": 0.625, "class_id": 0, "track_id": 9, "keypoints": [[0.75, 0.375, 0.25]], "attrs": [0.25]}
+ ],
+ "monotonic_ms": 123456.75,
+ "embedding_dim": 4,
+ "embeddings": [
+  {"det_index": 2, "values": [0.5, -0.5, 0.5, -0.5]},
+  {"det_index": 0, "values": [1.0, 0.0, 0.0, 0.0]}
+ ]
+}

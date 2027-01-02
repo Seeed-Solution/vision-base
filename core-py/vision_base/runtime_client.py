@@ -623,9 +623,11 @@ class RuntimeClient:
             cx=x["cx"], cy=x["cy"], w=x["w"], h=x["h"], score=x["score"],
             class_id=x["class_id"], track_id=x["track_id"],
             keypoints=tuple(v for kpt in x["keypoints"] for v in kpt),
-            attrs=tuple(x["attrs"])) for x in d["detections"]]
+            attrs=tuple(x["attrs"]),
+            embedding=x["embedding"]) for x in d["detections"]]
         res = FrameResult(stream_id="", seq=d["seq"], wall_ms=d["wall_ms"],
                           geom=geom, detections=detections,
                           inference_ms=d["inference_ms"],
-                          queue_delay_ms=d["queue_delay_ms"])
+                          queue_delay_ms=d["queue_delay_ms"],
+                          monotonic_ms=d["monotonic_ms"])
         return d["stream_index"], res

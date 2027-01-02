@@ -1,6 +1,9 @@
 #include "vb/wire.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <set>
 
 namespace vb {
 namespace {
@@ -67,6 +70,25 @@ bool vbr1_validate(const WireFrameRec& r, std::string& err) {
               std::to_string(attrs) + ")";
         return false;
     }
+    if (!r.monotonic_ms) {
+        if (r.embeddings.empty()) return true;
+        err = "VBR1 embeddings need monotonic_ms";
+        return false;
+    }
+    if (!std::isfinite(*r.monotonic_ms) || *r.monotonic_ms < 0 ||
+        r.embedding_dim < 1 || r.embedding_dim > 2048 ||
+        r.embeddings.size() > std::min<size_t>(n_det, 16)) {
+        err = "VBR1 extension clock, dimension or count invalid";
+        return false;
+    }
+    std::set<size_t> seen;
+    for (const auto& e : r.embeddings) {
+        if (e.det_index >= n_det || !seen.insert(e.det_index).second ||
+            e.values.size() != static_cast<size_t>(r.embedding_dim)) {
+            err = "VBR1 embedding index or length invalid";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -81,10 +103,16 @@ bool wire_encode_vbr1(const WireFrameRec& r, std::vector<uint8_t>& out,
     }
     if (err) err->clear();
     const uint16_t n_det = static_cast<uint16_t>(r.dets.size());
-    const size_t body_len =
+    size_t body_len =
         64 + size_t(n_det) * 28 +
         size_t(n_det) * r.kpt_per_det * 3 * 4 +
         size_t(n_det) * r.attr_per_det * 4;
+    if (r.monotonic_ms)
+        body_len += 12 + r.embeddings.size() * (4 + 4 * size_t(r.embedding_dim));
+    if (body_len > kMaxVbr1Body) {
+        if (err) *err = "VBR1 body of " + std::to_string(body_len) + " bytes exceeds the limit";
+        return false;
+    }
 
     put_header(out, "VBR1", static_cast<uint32_t>(body_len));
     put_u32(out, r.stream_index);
@@ -103,7 +131,7 @@ bool wire_encode_vbr1(const WireFrameRec& r, std::vector<uint8_t>& out,
     put_f32(out, r.inference_ms);
     put_f32(out, r.queue_delay_ms);
     out.push_back(r.attr_per_det);
-    out.push_back(0);  // reserved u8
+    out.push_back(r.monotonic_ms ? 1 : 0);  // flags: bit 0 = extension tail
     put_u16(out, 0);   // reserved u16
     for (const auto& d : r.dets) {
         put_f32(out, d.cx);
@@ -116,6 +144,15 @@ bool wire_encode_vbr1(const WireFrameRec& r, std::vector<uint8_t>& out,
     }
     for (float v : r.kpts) put_f32(out, v);
     for (float v : r.attrs) put_f32(out, v);
+    if (!r.monotonic_ms) return true;
+    put_f64(out, *r.monotonic_ms);
+    put_u16(out, static_cast<uint16_t>(r.embeddings.size()));
+    put_u16(out, static_cast<uint16_t>(r.embedding_dim));
+    for (const auto& e : r.embeddings) {
+        put_u16(out, static_cast<uint16_t>(e.det_index));
+        put_u16(out, 0);  // reserved
+        for (float v : e.values) put_f32(out, v);
+    }
     return true;
 }
 
