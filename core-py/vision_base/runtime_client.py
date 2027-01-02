@@ -9,6 +9,9 @@ thread (§6.5.1). Calling ``request`` on the reader thread raises RuntimeError.
 from __future__ import annotations
 
 import itertools
+import logging
+import os
+import queue
 import re
 import signal
 import socket
@@ -20,6 +23,8 @@ from typing import Callable
 
 from . import wire
 from .types import Detection, Event, FrameResult, Hello, LetterboxGeom, TensorFrame
+
+log = logging.getLogger("vision_base.runtime_client")
 
 __all__ = ["RuntimeError_", "RuntimeGone", "RuntimeClient"]
 
@@ -69,6 +74,115 @@ class _Reply:
         self.error: BaseException | None = None
 
 
+def _try_each(*steps: Callable[[], object]) -> None:
+    """Run every step. Neither a failing one nor its logging stops the rest."""
+    for step in steps:
+        try:
+            step()
+        except Exception:
+            try:
+                log.exception("cleaning up after a vb-runtime failed")
+            except Exception:       # a broken log handler
+                pass
+
+
+class _Spawn:
+    """One child and its connection, created on the spawner thread. An interrupt
+    only reaches the main thread, so there it could leave a descriptor behind.
+    Cancelled, it leaves nothing, and creates nothing if it was not its turn."""
+
+    def __init__(self, argv: list[str], cfg_path: str) -> None:
+        self._argv, self._cfg_path = argv, cfg_path
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._started: tuple = (None, None)     # Popen and our socket
+        self.reply: queue.SimpleQueue = queue.SimpleQueue()
+
+    def run(self) -> None:
+        proc = parent = child = error = None
+        if self._cancelled:
+            return
+        try:
+            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            cmd = [a.format(fd=child.fileno()) for a in self._argv]
+            proc = subprocess.Popen([*cmd, "--config", self._cfg_path],
+                                    pass_fds=(child.fileno(),),
+                                    stdin=subprocess.DEVNULL)
+        except BaseException as exc:    # raised by result()
+            error = exc
+        try:
+            if child is not None:
+                child.close()
+        except BaseException as exc:    # left open, it would hide the child's EOF
+            error = error or exc
+        with self._lock:
+            if error is None and not self._cancelled:
+                self._started, proc, parent = (proc, parent), None, None
+        if proc is not None:            # nobody will take them
+            _try_each(proc.kill, lambda: proc.wait(2.0))
+        if parent is not None:
+            _try_each(parent.close)
+        self.reply.put(error)
+
+    def result(self) -> tuple:
+        error = self.reply.get()
+        if error is not None:
+            raise error
+        return self._started
+
+    def cancel(self) -> tuple:
+        """Ends result(). Returns what the requester has to clean up."""
+        with self._lock:
+            self._cancelled = True
+        self.reply.put(RuntimeGone("runtime closed"))
+        return self._started
+
+
+_spawner_lock = threading.Lock()
+_spawner_queue: queue.SimpleQueue | None = None
+
+
+def _spawner() -> queue.SimpleQueue:
+    """Queue of the one thread that starts every vb-runtime of this process.
+
+    vb-runtime asks for SIGTERM when its parent dies (PR_SET_PDEATHSIG), and
+    Linux takes the parent to be the *thread* that started it. This thread ends
+    only with the process, so the child does not die with, say, a shard's
+    restart thread, and still dies with the process.
+    """
+    global _spawner_queue
+    if _spawner_queue is None:
+        with _spawner_lock:
+            if _spawner_queue is None:
+                requests: queue.SimpleQueue = queue.SimpleQueue()
+                try:
+                    threading.Thread(target=_serve, args=(requests,), daemon=True,
+                                     name="vb-runtime-spawner").start()
+                    _spawner_queue = requests
+                except BaseException:   # it may run although start() raised
+                    if _spawner_queue is not requests:
+                        requests.put(None)
+                    raise
+    return _spawner_queue
+
+
+def _serve(requests: queue.SimpleQueue) -> None:
+    while (spawn := requests.get()) is not None:
+        try:
+            spawn.run()
+        except BaseException as exc:    # every vb-runtime needs this thread
+            spawn.reply.put(exc)
+
+
+def _forget_spawner() -> None:
+    """A forked child has neither the thread nor, maybe, a free lock."""
+    global _spawner_lock, _spawner_queue
+    _spawner_lock, _spawner_queue = threading.Lock(), None
+
+
+os.register_at_fork(after_in_child=_forget_spawner)
+
+
 class RuntimeClient:
     def __init__(self, argv: list[str], runtime_cfg_path: str, *,
                  on_frame: Callable[[int, FrameResult], None],
@@ -99,7 +213,12 @@ class RuntimeClient:
         self._pending_lock = threading.Lock()
         self._pending: dict[str, _Reply] = {}
         self._req_ids = itertools.count(1)
-        self._hello_event = threading.Event()
+        # One item once start() need not wait any longer. Not an Event: a signal
+        # inside its wait() can leave it locked, and the reader stuck in set().
+        self._hello_ready: queue.SimpleQueue = queue.SimpleQueue()
+        self._hello_error: RuntimeError_ | None = None
+        self._start_once = threading.Lock()     # taken by start(), for good
+        self._spawn: _Spawn | None = None
         self._closed = False
         # How long the reader lets a child that closed the connection exit by
         # itself before it is terminated; stop() may extend it.
@@ -108,32 +227,50 @@ class RuntimeClient:
     # ------------------------------------------------------------------ start
 
     def start(self, hello_timeout_s: float = 10.0) -> Hello:
-        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        cmd = [a.format(fd=child.fileno()) for a in self.argv]
-        cmd += ["--config", self.runtime_cfg_path]
+        """Start the child and wait for its hello. Works once per client.
+
+        If this raises, an interrupt of the caller included, the child, its
+        reader and the connection are gone. ``on_exit`` reports every exit after
+        a fitting hello, except one caused by that cleanup; it does not wait for
+        start() to return. So a child that exits by itself right after its hello
+        is reported even if start() is interrupted at that very moment.
+        """
+        if not self._start_once.acquire(blocking=False) or self._closed:
+            raise RuntimeGone("runtime already started or closed")
+        self._spawn = _Spawn(self.argv, self.runtime_cfg_path)
         try:
-            self.proc = subprocess.Popen(cmd, pass_fds=(child.fileno(),),
-                                         stdin=subprocess.DEVNULL)
-        finally:
-            child.close()
-        self._sock = parent
-        self._reader = threading.Thread(target=self._read_loop,
-                                        name="vb-runtime-reader", daemon=True)
-        self._reader.start()
-        if not self._hello_event.wait(hello_timeout_s):
-            self.kill()
-            raise TimeoutError(f"hello not received within {hello_timeout_s}s")
-        if self.hello is None:
+            # kill() sets _closed and then looks for _spawn and proc; here they
+            # are set before _closed is read. So one side always sees the other.
+            if not self._closed:
+                _spawner().put(self._spawn)
+                self.proc, self._sock = self._spawn.result()
+            if self._closed:
+                raise RuntimeGone("runtime closed")
+            self._reader = threading.Thread(target=self._read_loop,
+                                            name="vb-runtime-reader",
+                                            daemon=True)
+            self._reader.start()
+            arrived = True
+            try:
+                self._hello_ready.get(timeout=hello_timeout_s)
+            except queue.Empty:
+                arrived = False
+            hello = self.hello
+            if hello is not None:
+                return hello
+            if self._hello_error is not None:
+                raise self._hello_error
+            if not arrived:
+                raise TimeoutError(f"hello not received within {hello_timeout_s}s")
             # reader hit EOF before hello: fail fast instead of waiting out the
             # full timeout.
-            self.kill()
             raise RuntimeGone("runtime exited before hello")
-        try:
-            check_runtime_version(self.hello.runtime_version)
-        except RuntimeError_:
+        except BaseException:
+            self._closed = True
+            self.hello = None           # the exit caused here is not reported
+            self.proc, self._sock = self._spawn.cancel()
             self.kill()
             raise
-        return self.hello  # type: ignore[return-value]
 
     @property
     def pid(self) -> int | None:
@@ -211,6 +348,9 @@ class RuntimeClient:
 
     def stop(self, timeout_s: float = 5.0) -> None:
         """Clean stop; SIGTERM after timeout, SIGKILL 2 s later (§6.4)."""
+        if self.proc is None:           # no child yet that could be asked
+            self.kill()
+            return
         self._exit_grace_s = max(self._exit_grace_s, timeout_s)
         try:
             self.request("stop", timeout_s)
@@ -231,11 +371,13 @@ class RuntimeClient:
                     self.proc.kill()
                     self.proc.wait(2.0)
         self._close_socket()
-        if self._reader is not None:
+        if self._reader is not None and self._reader.is_alive():
             self._reader.join(timeout_s)
 
     def kill(self) -> None:
         self._closed = True
+        if self._spawn is not None:
+            self._spawn.cancel()
         if self.proc is not None and self.proc.poll() is None:
             self.proc.kill()
             try:
@@ -243,7 +385,7 @@ class RuntimeClient:
             except subprocess.TimeoutExpired:
                 pass
         self._close_socket()
-        if self._reader is not None:
+        if self._reader is not None and self._reader.is_alive():
             self._reader.join(2.0)
 
     def _send_all(self, sock: socket.socket, data: bytes, deadline: float,
@@ -306,9 +448,8 @@ class RuntimeClient:
         self._reader_ident = threading.get_ident()
         sock = self._sock
         buf = b""
-        assert sock is not None
         desynced = False
-        while not desynced:
+        while sock is not None and not desynced:    # None: kill() was faster
             try:
                 chunk = sock.recv(65536)
             except OSError:
@@ -346,7 +487,7 @@ class RuntimeClient:
         # waiters are collected leaves no request behind that nobody answers.
         grace_s = 1.0 if self._sock is None else self._exit_grace_s
         self._close_socket()
-        self._hello_event.set()  # unblock start() if hello never arrived
+        self._hello_ready.put(None)  # unblock start() if hello never arrived
         with self._pending_lock:
             entries = list(self._pending.values())
             self._pending.clear()
@@ -354,8 +495,8 @@ class RuntimeClient:
             e.error = RuntimeGone("runtime closed connection")
             e.event.set()
         code = self._reap(grace_s)
-        # Only post-hello exits go to on_exit; pre-hello failures surface as
-        # start() raising and are counted by the caller exactly once.
+        # Only exits after a fitting hello go to on_exit; earlier failures
+        # surface as start() raising.
         if self.hello is None:
             return
         try:
@@ -436,7 +577,9 @@ class RuntimeClient:
     def _dispatch_control(self, obj: dict) -> None:
         op = obj.get("op")
         if op == "hello":
-            self.hello = Hello(
+            if self.hello is not None or self._hello_error is not None:
+                return                  # the first one counts
+            hello = Hello(
                 runtime_version=obj.get("runtime_version", ""),
                 abi=int(obj.get("abi", 0)),
                 backend=obj.get("backend", ""),
@@ -446,7 +589,14 @@ class RuntimeClient:
                 attr_names=tuple(obj.get("attr_names", ())),
                 pid=int(obj.get("pid", 0)),
                 stage2_ready=bool(obj.get("stage2_ready", False)))
-            self._hello_event.set()
+            try:
+                check_runtime_version(hello.runtime_version)
+                self.hello = hello
+            except RuntimeError_ as exc:
+                self._hello_error = exc
+            if self._closed:            # too late; start() gave up on it
+                self.hello = None
+            self._hello_ready.put(None)
         elif op == "reply":
             req = obj.get("req")
             with self._pending_lock:

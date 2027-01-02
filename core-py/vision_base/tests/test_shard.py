@@ -608,7 +608,8 @@ def test_stop_while_runtime_is_starting_reclaims_the_child():
     try:
         t = threading.Thread(target=shard.start, daemon=True)
         t.start()
-        wait_for(lambda: shard._starting is not None, what="start in flight")
+        wait_for(lambda: shard._starting is not None
+                 and shard._starting.proc is not None, what="start in flight")
         child = shard._starting.proc
         assert child.poll() is None
 

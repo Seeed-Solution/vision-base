@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -16,6 +19,7 @@ import pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
+from vision_base import embed
 from vision_base.embed import Runtime, RuntimeGone
 from vision_base.runtime_client import RuntimeError_
 from vision_base.types import Event, FrameResult
@@ -284,3 +288,100 @@ def test_oversize_frame_ends_results_with_runtime_gone(tmp_path, stuck):
             assert rt._client.proc.returncode is not None
     finally:
         restore_env(saved)
+
+
+@pytest.mark.parametrize("binary", ["fake", pytest.param("real", marks=[
+    pytest.mark.native, pytest.mark.skipif(not os.environ.get("VB_RUNTIME_BIN"),
+                                           reason="needs VB_RUNTIME_BIN")])])
+def test_interrupted_start_leaves_nothing(tmp_path, monkeypatch, binary):
+    """SIGINT once the client has started but the Runtime does not hold it yet."""
+    clients = []
+
+    class Interrupted(embed.RuntimeClient):
+        def start(self, *args):
+            clients.append(self)
+            super().start(*args)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(10)
+
+    monkeypatch.setattr(embed, "RuntimeClient", Interrupted)
+    rt = make_rt(tmp_path)
+    if binary == "real":
+        rt._runtime_argv[:] = [os.environ["VB_RUNTIME_BIN"], "--ipc-fd", "{fd}"]
+    fds = len(os.listdir("/proc/self/fd"))
+    with pytest.raises(KeyboardInterrupt):
+        rt.start()
+    assert rt._client is None
+    assert clients[0].proc.returncode is not None
+    assert not clients[0]._reader.is_alive()
+    assert len(os.listdir("/proc/self/fd")) == fds
+    rt.stop()
+
+
+def start_in_thread(rt):
+    """(thread, results): results gets the hello or the exception."""
+    results = []
+
+    def run():
+        try:
+            results.append(rt.start())
+        except BaseException as exc:
+            results.append(exc)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, results
+
+
+@pytest.mark.parametrize("held", ["popen", "return"])
+@pytest.mark.parametrize("stop", [False, True])
+def test_one_start_at_a_time_and_stop_reaches_it(tmp_path, monkeypatch, held, stop):
+    """start() is held while the child is created, or after its hello but before
+    the Runtime holds the client."""
+    reached, release, children = threading.Event(), threading.Event(), []
+    real_popen, real_client = subprocess.Popen, embed.RuntimeClient
+
+    def hold(where):
+        if where == held:
+            reached.set()
+            assert release.wait(20)
+
+    def popen(*args, **kwargs):
+        children.append(real_popen(*args, **kwargs))
+        hold("popen")
+        return children[-1]
+
+    class Client(real_client):
+        def start(self, *args):
+            hello = super().start(*args)
+            hold("return")
+            return hello
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(embed, "RuntimeClient", Client)
+    rt = make_rt(tmp_path)
+    fds = len(os.listdir("/proc/self/fd"))
+    t, results = start_in_thread(rt)
+    assert reached.wait(10)
+    with pytest.raises(RuntimeError, match="already started"):
+        rt.start()                          # and the first one is not disturbed
+    if stop:
+        rt.stop()
+        if held == "popen":                 # ends without waiting for Popen
+            t.join(5)
+            assert not t.is_alive()
+    release.set()
+    t.join(10)
+    assert not t.is_alive() and len(children) == 1
+    if stop:
+        assert type(results[0]) is RuntimeGone
+    else:
+        assert results[0].backend == "fake"
+        with pytest.raises(RuntimeError, match="already started"):
+            rt.start()
+        assert rt._client.proc.poll() is None
+        rt.stop()
+    assert rt._client is None and rt._starting is None
+    wait_for(lambda: children[0].returncode is not None, what="child collected")
+    wait_for(lambda: len(os.listdir("/proc/self/fd")) == fds, what="descriptors")
+    assert not [x for x in threading.enumerate() if x.name == "vb-runtime-reader"]

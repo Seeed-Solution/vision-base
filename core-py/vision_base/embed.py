@@ -34,6 +34,9 @@ class Runtime:
         self._open_timeout_s = open_timeout_s
 
         self._client: RuntimeClient | None = None
+        self._starting: RuntimeClient | None = None
+        # Guards the two above. Reentrant: a signal handler may call stop().
+        self._life_lock = threading.RLock()
         self._exited = False
         self.frames_dropped = 0
 
@@ -70,23 +73,43 @@ class Runtime:
     # ----------------------------------------------------------- lifecycle
 
     def start(self):
-        if self._client is not None:
-            raise RuntimeError("already started")
         client = RuntimeClient(self._runtime_argv, self._cfg_path,
                                on_frame=self._on_frame,
                                on_event=self._on_event,
                                on_stats=lambda stats: None,
                                on_state=lambda i, s, e: None,
                                on_exit=self._on_exit)
-        hello = client.start(self._hello_timeout_s)
-        self._client = client
-        return hello
+        try:
+            with self._life_lock:
+                if self._client is not None or self._starting is not None:
+                    raise RuntimeError("already started")
+                self._starting = client
+            hello = client.start(self._hello_timeout_s)
+            with self._life_lock:
+                if self._starting is not client:
+                    raise RuntimeGone("runtime stopped while starting")
+                self._client, self._starting = client, None
+            return hello
+        except BaseException:       # only what this call owns
+            with self._life_lock:
+                if self._starting is client:
+                    self._starting = None
+                if self._client is client:
+                    self._client = None
+            client.kill()
+            raise
 
     def stop(self) -> None:
-        client = self._client
+        with self._life_lock:
+            client, starting = self._client, self._starting
+            self._starting = None
+        if starting is not None:
+            starting.kill()
         if client is not None:
             client.stop()
-        self._client = None
+            with self._life_lock:
+                if self._client is client:
+                    self._client = None
         self._exited = True
         with self._cv:
             self._cv.notify_all()

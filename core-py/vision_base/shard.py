@@ -188,11 +188,12 @@ class Shard:
                 return
             with self._mu:
                 stopping = self._stopping
-                if self._starting is client:
-                    self._starting = None
                 if not stopping:
                     self._client = client
                     self._start_failures = 0
+                # Last: stop() must find the client in one place or the other.
+                if self._starting is client:
+                    self._starting = None
             if stopping:
                 # stop() ran while hello was in flight: never install the
                 # client and never replay the streams (report item 11).
