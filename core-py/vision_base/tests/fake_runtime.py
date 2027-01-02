@@ -5,6 +5,7 @@ lines, answers hello / reply / VBC1 stream_state / VBR1 frames / VBS1
 snapshots. Behaviour knobs come from the environment:
 
 - ``FAKE_EXIT_BEFORE_HELLO=1``: exit(1) immediately (pre-hello crash).
+- ``FAKE_EXIT_AFTER_HELLO=1``: exit(3) right after hello.
 - ``FAKE_NO_HELLO=1``: never send hello, just idle (hello-timeout test).
 - ``FAKE_CRASH_AFTER=N``: os._exit(1) once more than N control lines were read.
 - ``FAKE_FPS``: frame emission rate per stream (default 20).
@@ -256,6 +257,8 @@ def main() -> None:
         time.sleep(120)
         os._exit(0)
     send_hello()
+    if os.environ.get("FAKE_EXIT_AFTER_HELLO"):
+        os._exit(3)
     if os.environ.get("FAKE_DEAF"):
         while True:                # alive, but never drains the socket
             time.sleep(60)

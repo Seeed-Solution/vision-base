@@ -2,11 +2,14 @@
 Python fake native process (tests/fake_runtime.py)."""
 from __future__ import annotations
 
+import gc
 import json
 import os
+import queue
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -14,7 +17,7 @@ import time
 import pytest
 
 from late_reply import consume_replies_after
-from vision_base import __version__, wire
+from vision_base import __version__, runtime_client, wire
 from vision_base.runtime_client import (MAX_FRAME_BODY, RuntimeGone,
                                         RuntimeError_, RuntimeClient)
 from vision_base.types import StreamSpec
@@ -356,3 +359,372 @@ def test_replies_survive_a_disconnect_in_the_same_batch(monkeypatch):
     assert type(results["refused"]) is RuntimeError_
     assert str(results["refused"]) == "bad config"
     assert type(results["unanswered"]) is RuntimeGone
+
+
+# ------------------------------------------------------- starting the child
+
+
+def open_fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def assert_nothing_left(client, fds):
+    """No child, reader or descriptor, and no second child from this client."""
+    deadline = time.monotonic() + 10        # the spawner may still clean up
+    while open_fds() != fds and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert open_fds() == fds
+    assert client.proc is None or client.proc.returncode is not None
+    assert client._reader is None or not client._reader.is_alive()
+    with pytest.raises(RuntimeGone, match="already started"):
+        client.start(5.0)
+    assert open_fds() == fds
+
+
+def interrupt_when(event: threading.Event) -> None:
+    """A real SIGINT for the main thread, a moment after ``event``."""
+    def run():
+        assert event.wait(10)
+        time.sleep(0.1)
+        os.kill(os.getpid(), signal.SIGINT)
+    threading.Thread(target=run, daemon=True).start()
+
+
+class HeldPopen:
+    """The child exists, but Popen has not returned yet."""
+
+    def __init__(self, monkeypatch):
+        self.created, self.release = threading.Event(), threading.Event()
+        self.children = []
+        self._popen = subprocess.Popen
+        monkeypatch.setattr(subprocess, "Popen", self)
+
+    def __call__(self, *args, **kwargs):
+        self.children.append(self._popen(*args, **kwargs))
+        self.created.set()
+        assert self.release.wait(20)
+        return self.children[-1]
+
+    def assert_one_collected(self):
+        """By the client or the spawner; reading returncode collects nothing."""
+        deadline = time.monotonic() + 10
+        while (self.children[0].returncode is None
+               and time.monotonic() < deadline):
+            time.sleep(0.02)
+        assert [c.returncode is not None for c in self.children] == [True]
+
+
+def test_interrupt_while_the_child_is_being_created(monkeypatch):
+    exits = []
+    client = make_client(on_exit=exits.append)
+    fds = open_fds()
+    popen = HeldPopen(monkeypatch)
+    interrupt_when(popen.created)
+    with pytest.raises(KeyboardInterrupt):
+        client.start(30.0)
+    with pytest.raises(RuntimeGone):
+        client.start(5.0)                   # while Popen is still under way
+    popen.release.set()
+    assert_nothing_left(client, fds)
+    popen.assert_one_collected()
+    assert exits == []
+
+
+@pytest.mark.parametrize("close", ["kill", "stop"])
+def test_closing_a_queued_start_creates_no_child(close, monkeypatch):
+    """Another client's Popen hangs. The one behind it in the queue ends at once
+    when closed, and its child is never created."""
+    first, second = make_client(), make_client()
+    fds = open_fds()
+    popen = HeldPopen(monkeypatch)
+    errors = []
+
+    def start(client):
+        try:
+            client.start(10.0)
+        except Exception as exc:
+            errors.append((client, type(exc)))
+
+    threads = [threading.Thread(target=start, args=(c,), daemon=True)
+               for c in (first, second)]
+    threads[0].start()
+    assert popen.created.wait(10)
+    threads[1].start()
+    time.sleep(0.3)
+    assert threads[1].is_alive()
+    second.kill() if close == "kill" else second.stop()
+    threads[1].join(3)
+    assert not threads[1].is_alive() and errors == [(second, RuntimeGone)]
+    popen.release.set()
+    threads[0].join(10)
+    assert first.hello is not None and len(errors) == 1
+    first.stop()
+    assert_nothing_left(second, fds)
+    assert second.proc is None and len(popen.children) == 1
+
+
+def test_interrupt_before_the_request_is_queued(monkeypatch):
+    """The descriptor is closed by start(), not by whoever drops the exception."""
+    class Interrupted:
+        def put(self, spawn):
+            raise KeyboardInterrupt
+
+    client = make_client()
+    fds = open_fds()
+    with monkeypatch.context() as m:
+        m.setattr(runtime_client, "_spawner", Interrupted)
+        with pytest.raises(KeyboardInterrupt) as kept:
+            client.start(5.0)
+    gc.collect()
+    assert open_fds() == fds and kept.value.__traceback__ is not None
+    assert_nothing_left(client, fds)
+
+
+def spawner_threads() -> set:
+    return {t for t in threading.enumerate() if t.name == "vb-runtime-spawner"}
+
+
+def test_interrupt_while_the_spawner_is_being_created(monkeypatch):
+    """The thread exists, but Thread.start() was left by a real SIGINT."""
+    before = spawner_threads()
+    monkeypatch.setattr(runtime_client, "_spawner_queue", None)
+    created, real = threading.Event(), threading.Thread._bootstrap_inner
+
+    def delayed(thread):
+        if thread.name == "vb-runtime-spawner" and not created.is_set():
+            created.set()
+            time.sleep(1.0)
+        real(thread)
+
+    monkeypatch.setattr(threading.Thread, "_bootstrap_inner", delayed)
+    client = make_client()
+    fds = open_fds()
+    interrupt_when(created)
+    with pytest.raises(KeyboardInterrupt):
+        client.start(5.0)
+    assert_nothing_left(client, fds)
+    time.sleep(1.5)                                 # it is running by now
+    other = make_client()
+    other.start(5.0)
+    other.stop()
+    mine = spawner_threads() - before
+    runtime_client._spawner_queue.put(None)         # this test's own one
+    for t in mine:
+        t.join(5 if len(mine) == 1 else 0.1)
+    assert len(mine) == 1
+
+
+@pytest.mark.parametrize("close", ["kill", "stop"])
+def test_closing_while_the_child_is_being_created(close, monkeypatch):
+    """shard.stop() may close a client whose start() is still in flight."""
+    exits, errors = [], []
+    client = make_client(on_exit=exits.append)
+    fds = open_fds()
+    popen = HeldPopen(monkeypatch)
+
+    def start():
+        try:
+            client.start(10.0)
+        except Exception as exc:
+            errors.append(type(exc))
+
+    t = threading.Thread(target=start, daemon=True)
+    t.start()
+    assert popen.created.wait(10)
+    client.kill() if close == "kill" else client.stop(0.2)
+    popen.release.set()
+    t.join(10)
+    assert not t.is_alive() and errors == [RuntimeGone]
+    assert_nothing_left(client, fds)
+    popen.assert_one_collected()
+    assert exits == []
+
+
+def test_closing_before_start():
+    client = make_client()
+    fds = open_fds()
+    client.kill()
+    assert_nothing_left(client, fds)
+    assert client.proc is None
+
+
+def test_a_missing_binary_raises_in_the_caller():
+    client = make_client()
+    client.argv[0] = "/nonexistent/vb-runtime"
+    fds = open_fds()
+    with pytest.raises(FileNotFoundError):
+        client.start(5.0)
+    assert client.proc is None
+    assert_nothing_left(client, fds)
+
+
+@pytest.mark.parametrize("name", ["vb-runtime-spawner", "vb-runtime-reader"])
+def test_a_thread_that_cannot_start_leaves_nothing(name, monkeypatch):
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name == name:
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    client = make_client()
+    fds = open_fds()
+    with monkeypatch.context() as m:
+        if name == "vb-runtime-spawner":
+            m.setattr(runtime_client, "_spawner_queue", None)
+        m.setattr(threading.Thread, "start", start)
+        with pytest.raises(RuntimeError, match="new thread"):
+            client.start(5.0)
+    assert_nothing_left(client, fds)
+
+
+def test_a_failing_close_collects_the_child(monkeypatch):
+    client = make_client()
+    fds = open_fds()
+    popen = HeldPopen(monkeypatch)
+    popen.release.set()
+    real_close, failed = socket.socket.close, []
+
+    def close(sock):
+        real_close(sock)
+        if threading.current_thread().name == "vb-runtime-spawner" and not failed:
+            failed.append(True)
+            raise OSError("close failed")
+
+    monkeypatch.setattr(socket.socket, "close", close)
+    with pytest.raises(OSError, match="close failed"):
+        client.start(5.0)
+    assert_nothing_left(client, fds)
+    popen.assert_one_collected()
+
+
+@pytest.mark.parametrize("env, timeout_s, error", [
+    ("FAKE_NO_HELLO", 0.5, TimeoutError),
+    ("FAKE_EXIT_BEFORE_HELLO", 10.0, RuntimeGone),
+    ("FAKE_VERSION", 10.0, RuntimeError_)])
+def test_a_start_without_a_fitting_hello_leaves_nothing(
+        env, timeout_s, error, monkeypatch):
+    monkeypatch.setenv(env, "9.9.9")
+    exits = []
+    client = make_client(on_exit=exits.append)
+    fds = open_fds()
+    with pytest.raises(error):
+        client.start(timeout_s)
+    assert_nothing_left(client, fds)
+    assert exits == [] and client.hello is None
+
+
+@pytest.mark.parametrize("hello", ["missing", "arrived"])
+def test_interrupt_while_waiting_for_hello(hello, monkeypatch):
+    waiting = threading.Event()
+
+    class Waiting(queue.SimpleQueue):
+        def get(self, timeout=None):
+            if hello == "arrived":
+                super().get(timeout=timeout)
+            waiting.set()
+            return queue.SimpleQueue().get(timeout=timeout)
+
+    if hello == "missing":
+        monkeypatch.setenv("FAKE_NO_HELLO", "1")
+    exits = []
+    client = make_client(on_exit=exits.append)
+    client._hello_ready = Waiting()
+    fds = open_fds()
+    interrupt_when(waiting)
+    with pytest.raises(KeyboardInterrupt):
+        client.start(30.0)
+    assert_nothing_left(client, fds)
+    assert exits == [] and client.hello is None
+
+
+@pytest.mark.parametrize("versions, stays, accepted", [
+    (["9.9.9", __version__], True, False),
+    ([__version__, "9.9.9"], True, True),
+    ([__version__, __version__], False, True)])
+def test_only_the_first_hello_counts(versions, stays, accepted, tmp_path):
+    """All of them arrive in one write, and start() looks only afterwards."""
+    script = tmp_path / "hellos.py"
+    script.write_text(f"""
+import json, os, struct, sys, time
+def hello(pid, version):
+    body = json.dumps({{"op": "hello", "pid": pid,
+                       "runtime_version": version}}).encode()
+    return struct.pack("<4sI", b"VBC1", len(body)) + body
+os.write(int(sys.argv[1]), b"".join(
+    hello(i, v) for i, v in enumerate({versions!r}, 1)))
+time.sleep(60 * {stays:d})
+""")
+
+    class Late(queue.SimpleQueue):
+        def get(self, timeout=None):
+            super().get(timeout=timeout)
+            time.sleep(0.3)
+
+    exits = []
+    client = make_client(on_exit=exits.append)
+    client.argv = [sys.executable, str(script), "{fd}"]
+    client._hello_ready = Late()
+    fds = open_fds()
+    if accepted:
+        assert client.start(10.0).pid == 1
+        if stays:
+            client.kill()
+        client._reader.join(10)
+        assert exits == [-signal.SIGKILL if stays else 0]
+    else:
+        with pytest.raises(RuntimeError_, match="9.9.9"):
+            client.start(10.0)
+        assert exits == [] and client.hello is None
+    assert_nothing_left(client, fds)
+
+
+def test_exit_right_after_hello_is_reported_once(monkeypatch):
+    monkeypatch.setenv("FAKE_EXIT_AFTER_HELLO", "1")
+    for _ in range(5):
+        exits = []
+        client = make_client(on_exit=exits.append)
+        fds = open_fds()
+        assert client.start(5.0).backend == "fake"
+        client._reader.join(10)
+        assert_nothing_left(client, fds)
+        assert exits == [3]
+
+
+def test_children_survive_their_caller_on_one_spawner_thread():
+    clients = [make_client() for _ in range(3)]
+    for client in clients:
+        t = threading.Thread(target=client.start)
+        t.start()
+        t.join(15)
+        assert not t.is_alive() and client.hello is not None
+    names = [t.name for t in threading.enumerate()]
+    assert names.count("vb-runtime-spawner") == 1
+    for client in clients:
+        client.stop()
+
+
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_a_forked_process_gets_its_own_spawner():
+    """The child has no spawner thread, and the lock may be held by a thread
+    that does not exist there either."""
+    client = make_client()
+    client.start(5.0)
+    with runtime_client._spawner_lock:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                mine = make_client()
+                ok = mine.start(10.0).pid == mine.pid
+                mine.stop()
+                os._exit(0 if ok else 1)
+            finally:
+                os._exit(2)
+    deadline = time.monotonic() + 20
+    while (done := os.waitpid(pid, os.WNOHANG)) == (0, 0):
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+        time.sleep(0.05)
+    assert os.waitstatus_to_exitcode(done[1]) == 0
+    assert client.proc.poll() is None                   # ours is not affected
+    client.stop()

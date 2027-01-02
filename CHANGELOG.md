@@ -20,6 +20,11 @@ entries stay there.
   types are not limited.
 - After any disconnect, a `vb-runtime` that does not exit by itself is
   terminated, then killed. Before, it blocked the restart for good.
+- A `vb-runtime` that crashed is restarted once. Before, every replacement was
+  terminated within moments of starting, and so the shard never recovered: the
+  kernel ends `vb-runtime` with the thread that started it, and the restart
+  thread was short-lived. The same happened to `embed.Runtime` when `start()` was
+  called on a thread that then ended.
 - A control reply that arrived just before a disconnect is no longer reported as
   `RuntimeGone`.
 
