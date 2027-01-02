@@ -56,6 +56,13 @@ struct ValidatedFileSource {
     ino_t ino = 0;
 };
 
+// A stream URL for logs and error messages: no user info, no query values, and
+// nothing from a path segment that carries key=value pairs (some cameras put the
+// password there). A URL that cannot be split safely becomes "***" after the
+// scheme, and so does every file: URL.
+//   rtsp://u:p@cam:554/s1?channel=1 -> rtsp://***@cam:554/s1?***
+std::string redact_url(const std::string& url);
+
 // True iff url begins with ASCII case-insensitive "file:" (regardless of
 // whether the rest is well-formed). Every such string enters the file policy
 // branch and can never fall back to DevPipeline or RTSP.
@@ -77,7 +84,7 @@ void reset_allow_file_dir_for_test();
 // Validates a file:/// URI against the pinned AllowDirAnchor, walks from the
 // pinned root_fd with O_NOFOLLOW, verifies S_ISREG via non-blocking O_PATH,
 // opens a fresh read fd via /proc/self/fd/<path_fd>, and re-verifies
-// (st_dev, st_ino) + lseek == 0.
+// (st_dev, st_ino) + lseek == 0. err never contains the path: callers log it.
 bool open_controlled_file(const std::string& url, ValidatedFileSource& out, std::string& err);
 
 // Validates a controlled file:/// URI (full anchor + O_PATH + read_fd check,

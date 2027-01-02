@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -178,6 +179,26 @@ void test_anchor_opath_fifo_symlinks_and_fd_hygiene() {
     CHECK(!vb::open_controlled_file("file://" + (allow / "missing.mp4").string(), vf, err));
     CHECK(count_open_fds() == fd_baseline);
 
+    // The error names the kind of failure and the system's reason, never the
+    // path: it may hold a secret, percent-encoded or not.
+    for (const char* name : {"user:s3cret@cam", "user:%733cret@cam", "s3cret"}) {
+        const std::pair<std::string, const char*> refused[] = {
+            {"/outside/" + std::string(name) + "/live",
+             "file path outside VB_ALLOW_FILE_DIR"},
+            {allow.string() + "/" + name + "/live",
+             "cannot traverse directory of the file path: No such file or directory"},
+            {allow.string() + "/" + name, "cannot open file: No such file or directory"},
+        };
+        for (const auto& [path, want] : refused) {
+            CHECK(!vb::open_controlled_file("file://" + path, vf, err));
+            CHECK_STREQ(err, want);
+            CHECK(!vb::validate_controlled_file_url("file://" + path, err));
+            CHECK_STREQ(err, want);
+            CHECK(vb::classify_source_url("file://" + path, err) == vb::SourceUrlKind::Rejected);
+            CHECK_STREQ(err, want);
+        }
+    }
+
     // 4. Pinned root_fd isolation: swapping the directory on disk at the same
     //    path without reload_allow_file_dir() must NOT read the new dir's file.
     const fs::path moved = base / "allow_old";
@@ -202,9 +223,42 @@ void test_anchor_opath_fifo_symlinks_and_fd_hygiene() {
     std::printf("file_url: anchor, O_PATH FIFO, symlinks, root-swap & fd hygiene OK\n");
 }
 
+void test_redact_url() {
+    const std::pair<const char*, const char*> cases[] = {
+        {"rtsp://cam:554/live/1", "rtsp://cam:554/live/1"},
+        {"rtsp://user:s3cret@cam:554/live", "rtsp://***@cam:554/live"},
+        {"rtsps://s3cret@cam/live", "rtsps://***@cam/live"},
+        {"rtsp://user:s3cret@x@cam/live", "rtsp://***@cam/live"},
+        {"rtsp://user:s3cret=@cam/live", "rtsp://***@cam/live"},
+        {"rtsp://user:s3/cret@cam/live", "rtsp://***"},
+        {"rtsp://user:s3?cret@cam/live", "rtsp://***"},
+        {"rtsp://user:s3#cret@cam/live", "rtsp://***"},
+        {"rtsp://cam/live?channel=1&password=s3cret", "rtsp://cam/live?***"},
+        {"rtsp://cam/live?s3cret", "rtsp://cam/live?***"},
+        {"rtsp://cam/live?password=s3@cret", "rtsp://***"},
+        {"rtsp://user:s3cret@cam/live?token=s3cret#s3cret", "rtsp://***@cam/live?***"},
+        {"rtsp://cam/live#s3cret", "rtsp://cam/live#***"},
+        {"rtsp://cam/live?next=http://s3cret", "rtsp://cam/live?***"},
+        {"rtsp://cam/user=admin&password=s3cret&channel=1/a", "rtsp://cam/***"},
+        {"rtsp://cam/a/user=admin_password=s3cret?x=1", "rtsp://cam/a/***"},
+        {"user:s3cret@cam/live", "***@cam/live"},
+        {"rtsp:/user:s3cret@cam/live", "***"},
+        {"user:s3cret://x@cam", "***"},
+        {"file:///data/a.mp4", "file:***"},
+        {"FILE:///data/s3cret/a.mp4", "file:***"},
+        {"", ""},
+    };
+    for (auto [url, want] : cases) {
+        CHECK_STREQ(vb::redact_url(url), want);
+        CHECK(vb::redact_url(url).find("s3") == std::string::npos);
+        CHECK(vb::redact_url(url).find("cret") == std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_redact_url();
     test_lexical_and_no_dev_fallback();
     test_anchor_opath_fifo_symlinks_and_fd_hygiene();
     std::printf("test_file_url: all checks passed\n");

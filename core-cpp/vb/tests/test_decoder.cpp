@@ -4,10 +4,14 @@
 //   D2 input buffer / null pointer validation
 //   D3 yolov8_dfl box-vs-cls role ambiguity (4*reg_max == num_classes)
 //   D4 non-finite candidates must not reach the detections
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -119,6 +123,300 @@ bool run_fixture(const std::string& path) {
     return true;
 }
 
+bool same_dets(const DetectionResult& a, const DetectionResult& b) {
+    if (a.dets.size() != b.dets.size()) return false;
+    for (size_t i = 0; i < a.dets.size(); ++i) {
+        const Detection &x = a.dets[i], &y = b.dets[i];
+        if (x.cx != y.cx || x.cy != y.cy || x.w != y.w || x.h != y.h ||
+            x.score != y.score || x.class_id != y.class_id)
+            return false;
+    }
+    return true;
+}
+
+std::unique_ptr<Decoder> dfl_decoder(const std::string& extra, int nc = 3) {
+    std::string err;
+    auto dec = make_decoder(R"({"type":"yolov8_dfl","reg_max":4,"strides":[8,16],"num_classes":)" +
+                                std::to_string(nc) + extra + "}", err);
+    CHECK_STREQ(err, "");
+    CHECK(dec != nullptr);
+    return dec;
+}
+
+// 32x32 canvas, strides 8 and 16: box, cls and class-sum per stride.
+struct Triplets {
+    Plane3 box8{16, 4, 4}, cls8{3, 4, 4}, sum8{1, 4, 4};
+    Plane3 box16{16, 2, 2}, cls16{3, 2, 2}, sum16{1, 2, 2};
+    std::vector<TensorView> views() {
+        return {box8.view(), cls8.view(), sum8.view(),
+                box16.view(), cls16.view(), sum16.view()};
+    }
+};
+
+// class_activation "none": probabilities are used as they are, and the three
+// maps of a stride are told apart by channel count in any order.
+void test_activated_scores() {
+    const auto dec = dfl_decoder(R"(,"class_activation":"none")");
+    auto run = [&](const std::vector<TensorView>& v, DetectionResult& o, std::string& err,
+                   float score = 0.35f) {
+        err.clear();
+        return dec->decode(v.data(), v.size(), 32, 32, score, 0.45f, o, err);
+    };
+    Triplets t;
+    t.cls8.at(0, 1, 1) = 0.9f;
+    t.cls8.at(2, 1, 1) = 0.6f;
+    t.cls16.at(1, 1, 1) = 0.5f;
+    // The sum map is not read, whatever it holds.
+    t.sum8.at(0, 1, 1) = std::numeric_limits<float>::quiet_NaN();
+    DetectionResult ref, o;
+    std::string err;
+    CHECK(run(t.views(), ref, err));
+    CHECK_STREQ(err, "");
+    CHECK(ref.dets.size() == 2);
+    CHECK(ref.dets[0].score == 0.9f && ref.dets[0].class_id == 0);  // no second sigmoid
+    CHECK(ref.dets[1].score == 0.5f && ref.dets[1].class_id == 1);
+    // Flat bins: every side is 1.5 strides away from the cell center.
+    CHECK_NEAR(ref.dets[0].cx, 12.0 / 32, 1e-6);
+    CHECK_NEAR(ref.dets[0].w, 24.0 / 32, 1e-6);
+    CHECK_NEAR(ref.dets[1].cy, 24.0 / 32, 1e-6);
+
+    std::vector<size_t> order{0, 1, 2, 3, 4, 5};
+    do {
+        const auto v = t.views();
+        std::vector<TensorView> shuffled;
+        for (size_t i : order) shuffled.push_back(v[i]);
+        CHECK(run(shuffled, o, err));
+        CHECK(same_dets(ref, o));
+    } while (std::next_permutation(order.begin(), order.end()));
+
+    CHECK(run(t.views(), o, err, 0.5f));  // a score equal to the threshold is out
+    CHECK(o.dets.size() == 1);
+
+    // Anything but one box, cls and sum map per stride fails.
+    const std::string want = "one box, cls and class-sum output per stride";
+    for (size_t i = 0; i < 6; ++i) {
+        auto missing = t.views();
+        missing.erase(missing.begin() + i);
+        CHECK(!run(missing, o, err));
+        CHECK(err.find(want) != std::string::npos);
+        auto twice = t.views();
+        twice.push_back(twice[i]);
+        CHECK(!run(twice, o, err));
+        CHECK(err.find(want) != std::string::npos);
+        auto replaced = t.views();
+        replaced[i] = replaced[(i + 1) % 6];
+        CHECK(!run(replaced, o, err));
+        CHECK(err.find(want) != std::string::npos);
+    }
+    Plane3 combined(19, 4, 4), unknown(2, 4, 4), other_stride(3, 8, 8);
+    for (Plane3* extra : {&combined, &unknown, &other_stride}) {
+        auto mixed = t.views();
+        mixed.push_back(extra->view());
+        CHECK(!run(mixed, o, err));
+        CHECK(err.find(want) != std::string::npos);
+    }
+    CHECK(!run({combined.view(), t.box16.view(), t.cls16.view(), t.sum16.view()}, o, err));
+    CHECK(!run({}, o, err));
+    // Without the key the sum maps are still refused.
+    const auto logits = dfl_decoder("");
+    const auto nine = t.views();
+    CHECK(!logits->decode(nine.data(), nine.size(), 32, 32, 0.35f, 0.45f, o, err));
+
+    // int8 rounding just outside [0,1] is clamped, logits are refused.
+    for (auto [raw, got] : {std::pair{1.004f, 1.0f}, std::pair{1.0f, 1.0f}}) {
+        t.cls8.at(0, 1, 1) = raw;
+        CHECK(run(t.views(), o, err));
+        CHECK(o.dets.size() == 2 && o.dets[0].score == got);
+    }
+    t.cls8.at(0, 1, 1) = 0.9f;
+    t.cls8.at(1, 0, 0) = -0.004f;
+    CHECK(run(t.views(), o, err));
+    CHECK(same_dets(ref, o));
+    for (float bad : {1.02f, -0.02f, 4.0f, -6.0f}) {
+        t.cls8.at(1, 0, 0) = bad;
+        CHECK(!run(t.views(), o, err));
+        CHECK(err.find("not probabilities") != std::string::npos);
+        CHECK(o.dets.empty());
+    }
+    t.cls8.at(1, 0, 0) = 0.0f;
+
+    // D4: non-finite values drop the cell and are counted.
+    for (float bad : {std::numeric_limits<float>::quiet_NaN(),
+                      std::numeric_limits<float>::infinity(),
+                      -std::numeric_limits<float>::infinity()}) {
+        Triplets n = t;
+        n.cls8.at(1, 1, 1) = bad;
+        CHECK(run(n.views(), o, err));
+        CHECK(o.dets.size() == 1 && o.dets[0].class_id == 1);
+        CHECK(err.find("dropped 1 non-finite") != std::string::npos);
+    }
+    Triplets n = t;
+    for (int b = 0; b < 4; ++b) n.box8.at(b, 1, 1) = std::numeric_limits<float>::quiet_NaN();
+    CHECK(run(n.views(), o, err));
+    CHECK(o.dets.size() == 1 && all_finite(o));
+    CHECK(err.find("dropped 1 non-finite") != std::string::npos);
+
+    for (const char* bad : {R"("num_classes":1)", R"("num_classes":64)",
+                            R"("num_classes":16,"reg_max":4)"}) {
+        const std::string cfg = std::string(R"({"type":"yolov8_dfl","class_activation":)");
+        CHECK(make_decoder(cfg + "\"none\"," + bad + "}", err) == nullptr);
+        CHECK(err.find("needs num_classes other than") != std::string::npos);
+        CHECK(make_decoder(cfg + "\"sigmoid\"," + bad + "}", err) != nullptr);
+    }
+    for (const char* bad : {"null", "true", "\"softmax\""}) {
+        CHECK(make_decoder(std::string(R"({"type":"yolov8_dfl","class_activation":)") + bad + "}",
+                           err) == nullptr);
+        CHECK(err.find("class_activation must be") != std::string::npos);
+    }
+    CHECK(make_decoder(R"({"type":"yolov8","class_activation":"none"})", err) == nullptr);
+    CHECK(err.find("only applies to yolov8_dfl") != std::string::npos);
+}
+
+// The 9-output export: strides 8, 16 and 32, 80 classes, 16 bins.
+void test_activated_nine_outputs() {
+    const std::string head = R"({"type":"yolov8_dfl","class_activation":"none","classes":[0])";
+    std::string err;
+    std::vector<Plane3> maps;
+    for (int64_t side : {4, 2, 1})
+        for (int64_t ch : {64, 80, 1}) maps.emplace_back(ch, side, side);
+    for (size_t level = 0; level < 3; ++level) {
+        maps[level * 3 + 1].at(0, 0, 0) = 0.4f + 0.1f * static_cast<float>(level);
+        maps[level * 3 + 1].at(1, 0, 0) = 0.95f;  // not selected
+        for (int side = 0; side < 4; ++side) maps[level * 3].at(side * 16, 0, 0) = 30.0f;
+    }
+    std::vector<TensorView> views;
+    for (auto it = maps.rbegin(); it != maps.rend(); ++it) views.push_back(it->view());
+    const auto dec = make_decoder(head + "}", err);
+    CHECK(dec != nullptr);
+    DetectionResult o;
+    CHECK(dec->decode(views.data(), 9, 32, 32, 0.35f, 0.45f, o, err));
+    CHECK(o.dets.size() == 3);
+    for (size_t i = 0; i < 3; ++i) {  // best score first: strides 32, 16, 8
+        CHECK(o.dets[i].class_id == 0);
+        CHECK_NEAR(o.dets[i].score, 0.6 - 0.1 * static_cast<double>(i), 1e-6);
+        CHECK_NEAR(o.dets[i].cx, 0.5 * (32 >> i) / 32, 1e-5);
+    }
+    // One stride fewer, and the same six maps for a stride listed twice.
+    CHECK(!dec->decode(views.data() + 3, 6, 32, 32, 0.35f, 0.45f, o, err));
+    CHECK(make_decoder(head + R"(,"strides":[8,16,16]})", err) == nullptr);
+    CHECK_STREQ(err, "decoder: class_activation \"none\" needs distinct strides");
+    CHECK(make_decoder(R"({"type":"yolov8_dfl","strides":[8,16,16]})", err) != nullptr);
+    CHECK(make_decoder(head + R"(,"strides":[8,16]})", err)
+              ->decode(views.data() + 3, 6, 32, 32, 0.35f, 0.45f, o, err));
+    CHECK(o.dets.size() == 2);
+}
+
+// Exact comparisons around the threshold and the ends of the tolerated range,
+// on 1,024 cells whose boxes do not overlap.
+void test_activated_score_limits() {
+    std::string err;
+    const auto dec = make_decoder(
+        R"({"type":"yolov8_dfl","class_activation":"none","num_classes":3,"reg_max":4,)"
+        R"("strides":[8],"classes":[2,0]})", err);
+    CHECK(dec != nullptr);
+    Plane3 box(16, 32, 32), cls(3, 32, 32), sum(1, 32, 32);
+    for (int side = 0; side < 4; ++side)
+        for (int i = 0; i < 1024; ++i) box.d[static_cast<size_t>(side * 4 * 1024 + i)] = 30.0f;
+    const TensorView views[3] = {box.view(), cls.view(), sum.view()};
+    DetectionResult o;
+    // Classes 0 and 2 tie everywhere; class 1 is not selected.
+    auto run = [&](float value, float threshold) {
+        for (size_t i = 0; i < 1024; ++i) {
+            cls.d[i] = cls.d[2048 + i] = value;
+            cls.d[1024 + i] = 7.0f;
+        }
+        err.clear();
+        return dec->decode(views, 3, 256, 256, threshold, 0.45f, o, err);
+    };
+    const float inf = std::numeric_limits<float>::infinity();
+    CHECK(run(0.0f, 0.0f) && o.dets.empty());
+    CHECK(run(std::numeric_limits<float>::denorm_min(), 0.0f) && o.dets.size() == 1024);
+    CHECK(run(std::numeric_limits<float>::min(), 0.0f) && o.dets.size() == 1024);
+    CHECK(run(std::nextafter(0.35f, 0.0f), 0.35f) && o.dets.empty());
+    CHECK(run(0.35f, 0.35f) && o.dets.empty());
+    CHECK(run(std::nextafter(0.35f, 1.0f), 0.35f) && o.dets.size() == 1024);
+    for (size_t i = 0; i < 1024; ++i) {  // ties: lowest class id, cells in order
+        CHECK(o.dets[i].class_id == 0);
+        CHECK_NEAR(o.dets[i].cx, (static_cast<double>(i % 32) + 0.5) / 32, 1e-5);
+        CHECK_NEAR(o.dets[i].cy, (static_cast<double>(i / 32) + 0.5) / 32, 1e-5);
+    }
+    CHECK(run(-0.01f, 0.0f) && o.dets.empty());
+    CHECK(run(1.01f, 0.35f) && o.dets.size() == 1024 && o.dets[0].score == 1.0f);
+    for (float bad : {std::nextafter(-0.01f, -inf), std::nextafter(1.01f, inf)}) {
+        CHECK(!run(bad, 0.35f));
+        CHECK(o.dets.empty() && err.find("not probabilities") != std::string::npos);
+    }
+}
+
+// `classes` picks the best of the selected classes, not the selected among the
+// best, and keeps the model's ids.
+void test_selected_classes() {
+    std::string err;
+    DetectionResult all, o;
+    Triplets t;
+    t.cls8.at(0, 1, 1) = 0.9f;
+    t.cls8.at(2, 1, 1) = 0.6f;
+    const auto nine = t.views();
+    for (auto [ids, cid, score] : {std::tuple{"[2]", 2, 0.6f}, std::tuple{"[2,1]", 2, 0.6f},
+                                   std::tuple{"[2,0]", 0, 0.9f}}) {
+        auto dec = dfl_decoder(R"(,"class_activation":"none","classes":)" + std::string(ids));
+        CHECK(dec->decode(nine.data(), nine.size(), 32, 32, 0.35f, 0.45f, o, err));
+        CHECK(o.dets.size() == 1);
+        CHECK(o.dets[0].class_id == cid && o.dets[0].score == score);
+    }
+
+    // Logits, 6 outputs: selecting every class equals the default path bit for
+    // bit, and an unselected class cannot drop a cell.
+    Triplets r;
+    uint32_t seed = 1;
+    for (Plane3* p : {&r.box8, &r.cls8, &r.box16, &r.cls16})
+        for (float& v : p->d) {
+            seed = seed * 1664525u + 1013904223u;
+            v = static_cast<float>(seed >> 16) / 65536.0f * 6.0f - 3.0f;
+        }
+    const TensorView six[4] = {r.box8.view(), r.cls8.view(), r.box16.view(), r.cls16.view()};
+    CHECK(dfl_decoder("")->decode(six, 4, 32, 32, 0.35f, 0.45f, all, err));
+    CHECK(all.dets.size() > 3);
+    CHECK(dfl_decoder(R"(,"classes":[2,0,1])")->decode(six, 4, 32, 32, 0.35f, 0.45f, o, err));
+    CHECK(same_dets(all, o));
+    CHECK(dfl_decoder(R"(,"classes":null)")->decode(six, 4, 32, 32, 0.35f, 0.45f, o, err));
+    CHECK(same_dets(all, o));
+    for (int i = 0; i < 16; ++i) r.cls8.d[i] = std::numeric_limits<float>::quiet_NaN();
+    err.clear();
+    const auto some = dfl_decoder(R"(,"classes":[1])");
+    CHECK(some->decode(six, 4, 32, 32, 0.35f, 0.45f, o, err));
+    CHECK_STREQ(err, "");
+    CHECK(!o.dets.empty());
+    for (const Detection& d : o.dets) CHECK(d.class_id == 1);
+    CHECK(!some->decode(six, 1, 32, 32, 0.35f, 0.45f, o, err));
+    CHECK(err.find("incomplete box/cls") != std::string::npos);
+
+    // yolov8 rows: cx, cy, w, h, 3 classes.
+    const float row[7] = {16, 16, 8, 8, 0.9f, 0.1f, 0.6f};
+    const TensorView v8{row, 7, {1, 7}, ""};
+    for (auto [ids, cid, score] : {std::tuple{"null", 0, 0.9f}, std::tuple{"[1,2]", 2, 0.6f}}) {
+        auto dec = make_decoder(R"({"type":"yolov8","num_classes":3,"classes":)" +
+                                    std::string(ids) + "}", err);
+        CHECK(dec != nullptr);
+        CHECK(dec->decode(&v8, 1, 32, 32, 0.35f, 0.45f, o, err));
+        CHECK(o.dets.size() == 1);
+        CHECK(o.dets[0].class_id == cid && o.dets[0].score == score);
+    }
+
+    for (const char* bad : {"[]", "[3]", "[-1]", "[1,1]", "[1.5]", "[1.0]", "[\"1\"]", "[true]",
+                            "7", "{}", "[18446744073709551615]"}) {
+        CHECK(make_decoder(R"({"type":"yolov8_dfl","num_classes":3,"classes":)" +
+                               std::string(bad) + "}", err) == nullptr);
+        CHECK_STREQ(err, "decoder: classes must be a non-empty array of distinct class ids "
+                         "in 0..2");
+    }
+    for (const char* type : {"yolox", "yolo_pose", "classify", "raw"}) {
+        CHECK(make_decoder(std::string(R"({"type":")") + type + R"(","classes":[0]})", err) ==
+              nullptr);
+        CHECK(err.find("classes only applies to") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -127,6 +425,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string dir = argv[1];
+    test_activated_scores();
+    test_activated_nine_outputs();
+    test_activated_score_limits();
+    test_selected_classes();
 
     // error cases
     {

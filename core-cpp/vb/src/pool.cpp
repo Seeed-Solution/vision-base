@@ -441,16 +441,26 @@ void ContextPool::emit_events(StreamState& s, const FrameMeta& m,
     }
 }
 
+std::vector<size_t> record_slots(const std::vector<Track>& alive, bool report_lost) {
+    std::vector<size_t> slots(alive.size(), kNoSlot);
+    size_t next = 0;
+    for (size_t i = 0; i < alive.size(); ++i)
+        if (report_lost || alive[i].misses == 0) slots[i] = next++;
+    return slots;
+}
+
 bool ContextPool::encode_frame_record(StreamState& s, const FrameBuf& f,
                                       const DetectionResult& res,
                                       const std::vector<Track>& alive,
                                       const std::vector<float>& attrs,
                                       size_t attr_total, std::string& err) {
+    const std::vector<size_t> slots = record_slots(alive, rt_->cfg_.report_lost);
     // Per-detection counts are u8 in VBR1; refuse rather than emit a record
     // whose declared and actual lengths disagree (B: record-boundary break).
     size_t kpt_n = 0;
-    for (auto& t : alive) {
-        if (t.kpts.empty()) continue;
+    for (size_t i = 0; i < alive.size(); ++i) {
+        const Track& t = alive[i];
+        if (slots[i] == kNoSlot || t.kpts.empty()) continue;
         if (kpt_n == 0) kpt_n = t.kpts.size();
         else if (t.kpts.size() != kpt_n) kpt_n = static_cast<size_t>(-1);
     }
@@ -469,13 +479,17 @@ bool ContextPool::encode_frame_record(StreamState& s, const FrameBuf& f,
     r.pad_x = res.geom.pad_x;
     r.pad_y = res.geom.pad_y;
     r.align = static_cast<uint8_t>(res.geom.align);
-    r.inference_ms = res.preprocess_ms + res.inference_ms + res.postprocess_ms;
+    r.inference_ms = rt_->cfg_.report_accelerator_ms
+                         ? res.inference_ms
+                         : res.preprocess_ms + res.inference_ms + res.postprocess_ms;
     r.queue_delay_ms = static_cast<float>(
         (std::chrono::duration<double>(
              std::chrono::steady_clock::now().time_since_epoch()).count() -
          f.t_mono_s) * 1000.0);
     r.kpt_per_det = static_cast<uint8_t>(kpt_n);
-    for (auto& t : alive) {
+    for (size_t i = 0; i < alive.size(); ++i) {
+        if (slots[i] == kNoSlot) continue;
+        const Track& t = alive[i];
         WireDet wd;
         wd.cx = t.det.cx;
         wd.cy = t.det.cy;
@@ -492,9 +506,9 @@ bool ContextPool::encode_frame_record(StreamState& s, const FrameBuf& f,
                 r.kpts.push_back(k.conf);
             }
         }
+        for (size_t a = 0; a < attr_total; ++a) r.attrs.push_back(attrs[i * attr_total + a]);
     }
     r.attr_per_det = static_cast<uint8_t>(attr_total);
-    r.attrs = attrs;
     std::vector<uint8_t> rec;
     // The encoder refuses a record whose vectors disagree with the declared
     // per-detection counts; report why instead of dropping the frame silently.

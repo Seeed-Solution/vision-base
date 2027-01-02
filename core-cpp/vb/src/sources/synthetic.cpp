@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "sources/synthetic.h"
+#include "sources/file_url.h"
 #include "sources/offline_source.h"
 #include <optional>
 #include "dev_tensor.h"
@@ -345,7 +346,7 @@ public:
     std::unique_ptr<FrameSource> create_source(const StreamSpec& s,
                                                std::string& err) override {
         if (s.url.rfind("synthetic://", 0) != 0) {
-            err = "synthetic backend cannot open url: " + s.url;
+            err = "synthetic backend cannot open url: " + redact_url(s.url);
             return nullptr;
         }
         SyntheticParams p = SyntheticParams::from_url(s.url);

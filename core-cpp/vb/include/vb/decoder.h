@@ -34,6 +34,12 @@ struct DecodeSpec {
     // Classes suppressed together by NMS. The runtime hands the same groups to
     // the tracker, so a class change inside a group keeps the track id.
     ClassGroups class_groups;
+    // yolov8_dfl: the graph already applied the sigmoid to the class maps and
+    // adds a class-sum map per stride (rknn_model_zoo export).
+    bool class_scores_activated = false;
+    // yolov8, yolov8_dfl: only these classes compete for a cell, ascending.
+    // Empty = all. Detections keep the model's class ids.
+    std::vector<int> classes;
 };
 
 // One model output tensor with the batch dimension already removed,

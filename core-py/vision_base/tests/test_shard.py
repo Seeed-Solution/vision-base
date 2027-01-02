@@ -376,6 +376,37 @@ def test_real_runtime_synthetic_backend(tmp_path):
         shard.stop()
 
 
+@pytest.mark.native
+@pytest.mark.skipif(not os.environ.get("VB_RUNTIME_BIN"),
+                    reason="needs VB_RUNTIME_BIN")
+@pytest.mark.parametrize("decoder,starts", [
+    ({"type": "yolox", "classes": [0]}, False),
+    ({"type": "yolo_pose", "classes": [0]}, False),
+    ({"type": "classify", "classes": [0]}, False),
+    ({"type": "yolov8", "classes": []}, False),
+    ({"type": "yolov8_dfl", "num_classes": 1, "class_activation": "none"}, False),
+    ({"type": "yolov8_dfl", "strides": [8, 16, 16], "class_activation": "none"}, False),
+    ({"type": "yolov8_dfl", "classes": [0, 2], "class_activation": "none"}, True),
+    ({"type": "yolox"}, True)])
+def test_real_runtime_checks_decoder_options(tmp_path, decoder, starts):
+    """The binary itself refuses them, also for a backend without a decoder."""
+    path = tmp_path / "rt.json"
+    path.write_text(json.dumps(
+        {**RT_CFG, "backend": {"name": "synthetic", "decoder": decoder}}))
+    client = RuntimeClient([os.environ["VB_RUNTIME_BIN"], "--ipc-fd", "{fd}"], str(path),
+                           **dict.fromkeys(("on_frame", "on_event", "on_stats", "on_state",
+                                            "on_exit"), lambda *a: None))
+    try:
+        if starts:
+            assert client.start(10.0).backend == "synthetic"
+        else:
+            with pytest.raises(RuntimeGone):
+                client.start(10.0)
+            assert client.proc.wait(timeout=5) == 1
+    finally:
+        client.stop()
+
+
 def test_repeated_state_delivered_once():
     """Review 2026-09-26: the same state arriving twice reaches the hook once."""
     app = RecordingApp()

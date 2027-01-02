@@ -21,6 +21,7 @@
 #include "check.h"
 #include "mpp_source.h"
 #include "sources/demux_bridge_gst.h"
+#include "sources/file_url.h"
 #include "sources/gst_offline_util.h"
 #include "trt_source.h"
 
@@ -100,6 +101,63 @@ void test_rtsp_builders() {
             std::printf("gst_parser_config: %s rtsp %s config-interval=-1 OK\n", name, codec.c_str());
         }
     }
+}
+
+// Whatever makes a hardware source refuse a stream, neither the returned error
+// nor stderr carries a secret from the URL.
+void test_refused_url_is_redacted() {
+    char allow[] = "/tmp/vb_allow_XXXXXX";
+    CHECK(::mkdtemp(allow) != nullptr);
+    ::setenv("VB_ALLOW_FILE_DIR", allow, 1);
+    std::string err;
+    CHECK(vb::reload_allow_file_dir(&err));
+    const std::string root = std::string("file://") + allow;
+    struct Case { std::string url, codec, want; };
+    const Case cases[] = {
+        {"rtsp://user:s3cret@cam/live?token=s3cret", "vp9", "codec"},  // the URL is fine
+        {"rtsps://user:s3cret@cam/live", "vp9", "codec"},
+        {"http://user:s3cret@cam/live?password=s3cret", "h264", "rtsp"},
+        {"file://user:s3cret@cam/a.mp4?password=s3cret", "h264", "empty authority"},
+        {"file:///outside/user:s3cret@cam/live", "h264", "outside VB_ALLOW_FILE_DIR"},
+        {root + "/user:s3cret@cam/live", "h264", "cannot traverse"},
+        {root + "/user:s3cret@cam", "h264", "cannot open file"},
+    };
+    using Maker = std::unique_ptr<vb::FrameSource> (*)(const vb::StreamSpec&, std::string&);
+    for (const auto& c : cases) {
+        for (Maker make : {Maker(vb::make_mpp_source), Maker(vb::make_trt_source)}) {
+            vb::StreamSpec spec;
+            spec.url = c.url;
+            spec.options_json = "{\"codec\":\"" + c.codec + "\"}";
+            std::FILE* log = std::tmpfile();
+            CHECK(log != nullptr);
+            std::fflush(stderr);
+            const int saved = ::dup(STDERR_FILENO);
+            ::dup2(::fileno(log), STDERR_FILENO);
+            err.clear();
+            const auto src = make(spec, err);
+            std::fflush(stderr);
+            ::dup2(saved, STDERR_FILENO);
+            ::close(saved);
+            std::rewind(log);
+            char buf[1024] = {0};
+            const size_t got = std::fread(buf, 1, sizeof(buf) - 1, log);
+            std::fclose(log);
+            const std::string text(buf, got);
+            CHECK(src == nullptr);
+            CHECK(err.find(c.want) != std::string::npos);
+            if (make == vb::make_mpp_source) {
+                CHECK(text.find("rknn source: " + err) != std::string::npos);
+                CHECK(text.find("***") != std::string::npos);
+            }
+            for (const std::string& s : {err, text})
+                CHECK(s.find("s3cret") == std::string::npos &&
+                      s.find("user") == std::string::npos);
+        }
+    }
+    ::unsetenv("VB_ALLOW_FILE_DIR");
+    vb::reload_allow_file_dir();
+    ::rmdir(allow);
+    std::printf("gst_parser_config: refused stream URLs are redacted OK\n");
 }
 
 // ---- 2/3. Real streams through the production callbacks ----
@@ -288,6 +346,7 @@ void test_streams(const std::string& dir) {
 int main() {
     gst_init(nullptr, nullptr);
     test_rtsp_builders();
+    test_refused_url_is_redacted();
     char dir[] = "/tmp/vb_parser_XXXXXX";
     CHECK(::mkdtemp(dir) != nullptr);
     test_streams(dir);

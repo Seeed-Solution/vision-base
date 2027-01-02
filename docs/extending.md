@@ -87,6 +87,35 @@ affected. Without the key nothing changes. Events carry the class of the frame
 they were raised on. The C ABI has no decoder, so there the key is
 `tracker.class_groups`.
 
+### YOLOv8 exports with probabilities, and class selection
+
+The RKNN export of `rknn_model_zoo` applies the sigmoid inside the model and adds
+a one-channel class sum per stride (9 outputs for 3 strides). Declare it, and
+name the classes you need:
+
+```json
+"decoder": {"type": "yolov8_dfl", "class_activation": "none", "classes": [0, 2]}
+```
+
+- `class_activation: "none"` needs exactly one box, class and class-sum output
+  per stride, in any order. They are recognized by channel count, so
+  `num_classes` must not be 1 or `4 * reg_max`, and `strides` must be distinct.
+- A selected class score in -0.01..1.01 is accepted and clamped to 0..1; one
+  further outside fails the frame. The 0.01 is an engineering margin for int8
+  rounding, not a measured value. Scores of classes that are not selected and the
+  values of the class-sum output are ignored.
+- `classes` also works with `yolov8` and with the default activation. Only the
+  listed classes compete for a detection, before NMS; ids stay the model's ids.
+
+### What the frame record contains
+
+- `tracker.report_lost: false` leaves tracks without a detection in the current
+  frame out. By default they stay, with their last box, until the tracker drops
+  them. Analyzers, `stage2` and snapshots see them either way.
+- `backend.report_inference: "accelerator"` makes `inference_ms` the inference
+  call alone. By default it includes pre- and postprocessing, as the statistics
+  always do.
+
 ### Two-stage text recognition
 
 `stage2` crops each tracked detection and runs a second, text-recognition model;

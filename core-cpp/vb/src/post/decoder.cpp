@@ -1,6 +1,7 @@
 // Decoder selection factory (spec BASE-1 §6.11, M1.15).
 #include <algorithm>
 #include <cmath>
+#include <set>
 #include <string>
 
 #include "post/tensor_check.h"
@@ -153,11 +154,66 @@ public:
     }
 };
 
+// Same rules and messages as _check_class_activation in vision_base/config.py.
+bool parse_class_activation(const Json& j, DecodeSpec& s, std::string& err) {
+    auto it = j.find("class_activation");
+    if (it == j.end()) return true;
+    const std::string mode = it->is_string() ? it->get<std::string>() : std::string();
+    if (mode != "none" && mode != "sigmoid") {
+        err = "decoder: class_activation must be \"none\" or \"sigmoid\"";
+        return false;
+    }
+    if (s.type != "yolov8_dfl") {
+        err = "decoder: class_activation only applies to yolov8_dfl";
+        return false;
+    }
+    s.class_scores_activated = mode == "none";
+    // Box, class and class-sum maps are told apart by channel count alone:
+    // the adapters do not pass output names.
+    if (s.class_scores_activated &&
+        (s.num_classes == 1 || s.num_classes == 4LL * s.reg_max)) {
+        err = "decoder: class_activation \"none\" needs num_classes other than 1 "
+              "and 4*reg_max";
+        return false;
+    }
+    if (s.class_scores_activated &&
+        std::set<int>(s.strides.begin(), s.strides.end()).size() != s.strides.size()) {
+        err = "decoder: class_activation \"none\" needs distinct strides";
+        return false;
+    }
+    return true;
+}
+
+// Same rules as _check_classes in vision_base/config.py.
+bool parse_classes(const Json& j, DecodeSpec& s, std::string& err) {
+    auto it = j.find("classes");
+    if (it == j.end() || it->is_null()) return true;
+    std::vector<int> ids;
+    bool ok = it->is_array() && !it->empty();
+    for (size_t i = 0; ok && i < it->size(); ++i) {
+        const Json& v = (*it)[i];
+        ok = v.is_number_integer() && v.get<double>() >= 0 && v.get<double>() < s.num_classes;
+        if (ok) ids.push_back(v.get<int>());
+    }
+    std::sort(ids.begin(), ids.end());
+    if (!ok || std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+        err = "decoder: classes must be a non-empty array of distinct class ids in 0.." +
+              std::to_string(s.num_classes - 1);
+        return false;
+    }
+    if (s.type != "yolov8" && s.type != "yolov8_dfl") {
+        err = "decoder: classes only applies to yolov8 and yolov8_dfl";
+        return false;
+    }
+    s.classes = std::move(ids);
+    return true;
+}
+
 bool parse_spec(const Json& j, DecodeSpec& s, std::string& err) {
     static const char* const kKnownKeys[] = {
         "type", "num_classes", "reg_max", "strides",
         "keypoints", "top_k", "softmax", "grid_center_activation",
-        "class_groups",
+        "class_groups", "class_activation", "classes",
     };
     for (auto it = j.begin(); it != j.end(); ++it) {
         bool known = false;
@@ -231,7 +287,7 @@ bool parse_spec(const Json& j, DecodeSpec& s, std::string& err) {
             return false;
         }
     }
-    return true;
+    return parse_class_activation(j, s, err) && parse_classes(j, s, err);
 }
 
 }  // namespace

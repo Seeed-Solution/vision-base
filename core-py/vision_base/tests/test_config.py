@@ -321,6 +321,56 @@ def test_class_groups_rejects_classify(tmp_path):
         load(path)
 
 
+def _with_base_option(tmp_path, section, key, value, **decoder):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    if section == "decoder":
+        raw["backend"]["decoder"] = {"type": "yolov8_dfl", **decoder, key: value}
+    else:
+        raw.setdefault(section, {})[key] = value
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    return raw, str(path)
+
+
+@pytest.mark.parametrize("section,key,value", [
+    ("decoder", "class_activation", "none"), ("decoder", "class_activation", "sigmoid"),
+    ("decoder", "classes", None), ("decoder", "classes", [7, 0]),
+    ("tracker", "report_lost", False), ("tracker", "report_lost", True),
+    ("backend", "report_inference", "total"), ("backend", "report_inference", "accelerator")])
+def test_base_options_reach_native_config(tmp_path, section, key, value):
+    raw, path = _with_base_option(tmp_path, section, key, value)
+    jsonschema.validate(raw, SCHEMA)
+    native = runtime_config(load(path), 0)
+    native = native["backend"]["decoder"] if section == "decoder" else native[section]
+    assert native[key] == value
+
+
+@pytest.mark.parametrize("section,key,value", [
+    *(("decoder", "class_activation", v) for v in (None, True, "softmax", [])),
+    *(("decoder", "classes", v) for v in ([], 7, [-1], [1, 1], [1.5], ["1"], [True])),
+    *(("tracker", "report_lost", v) for v in (None, 0, "no")),
+    *(("backend", "report_inference", v) for v in (None, True, "npu"))])
+def test_base_options_reject_invalid(tmp_path, section, key, value):
+    raw, path = _with_base_option(tmp_path, section, key, value)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(raw, SCHEMA)
+    with pytest.raises(ConfigError, match=rf"{section}\.{key}"):
+        load(path)
+
+
+@pytest.mark.parametrize("key,value,decoder", [
+    ("classes", [80], {}), ("classes", [2], {"num_classes": 2}),
+    ("classes", [0], {"type": "yolox"}), ("class_activation", "none", {"type": "yolov8"}),
+    ("class_activation", "none", {"num_classes": 1}),
+    ("class_activation", "none", {"num_classes": 64}),
+    ("class_activation", "none", {"num_classes": 16, "reg_max": 4}),
+    ("class_activation", "none", {"strides": [8, 16, 16]})])
+def test_decoder_options_reject_mismatch(tmp_path, key, value, decoder):
+    _, path = _with_base_option(tmp_path, "decoder", key, value, **decoder)
+    with pytest.raises(ConfigError, match=rf"decoder\.{key}"):
+        load(path)
+
+
 def test_decoder_config_validation():
     """M1.15b: exact spec error strings for classify/ctc."""
     invalid = FIXTURES / "config_invalid"
