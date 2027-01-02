@@ -471,6 +471,13 @@ int RknnHybrid::infer_nv12_fd(int src_fd, int src_w, int src_h, int y_stride,
     }
     s.last_drect = drect; s.has_last_drect = true;
 
+    // RGA wrote into input_mem via device DMA; align with Stage 2 before rknn_run.
+    if (const int sync_rc = rknn_mem_sync(s.ctx, s.input_mem, RKNN_MEMORY_SYNC_FROM_DEVICE);
+        sync_rc != RKNN_SUCC) {
+        err = "rknn_mem_sync(input from device)=" + std::to_string(sync_rc);
+        return -2;
+    }
+
     const int run_status = rknn_run(s.ctx, nullptr);
     const auto after_rknn = Clock::now();
     if (run_status != RKNN_SUCC) {

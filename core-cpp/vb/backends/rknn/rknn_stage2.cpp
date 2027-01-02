@@ -1,6 +1,7 @@
 #include "rknn_stage2.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -9,7 +10,10 @@
 #include <fstream>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <limits>
 #include <mutex>
@@ -67,6 +71,12 @@ bool valid_crop(const CropReq& c) {
 
 int even_floor(int x) { return x & ~1; }
 int even_ceil(int x) { return (x + 1) & ~1; }
+
+// RK3588 RGA3 enforces a minimum 68x2 geometry on both input and output.
+// Smaller crops or outputs fall back to RGA2, whose 32-bit MMU fails when
+// DMA-BUF pages reside above 4 GiB (e.g. 16 GiB boards).
+constexpr int kRga3MinWidth = 68;
+constexpr int kRga3MinHeight = 2;
 
 }  // namespace
 
@@ -185,16 +195,33 @@ public:
             if (!valid_crop(crops[i])) { err = "rknn stage2 crop bbox is invalid"; clear_outputs(outs, n); return -1; }
             int x0, y0, x1, y1;
             if (!crop_rect(frame, crops[i], x0, y0, x1, y1, err)) { clear_outputs(outs, n); return -1; }
-            const int rc = rga_crop(frame, x0, y0, x1 - x0, y1 - y0, err);
+            const int cw = x1 - x0;
+            const int ch = y1 - y0;
+            bool used_cpu = (cw < kRga3MinWidth || ch < kRga3MinHeight ||
+                             spec_.in_w < kRga3MinWidth || spec_.in_h < kRga3MinHeight);
+            int rc = 0;
+            if (used_cpu) {
+                rc = cpu_crop_nv12(frame, x0, y0, cw, ch, source_bytes, err);
+            } else {
+                rc = rga_crop(frame, x0, y0, cw, ch, err);
+                if (rc != 0) {
+                    err.clear();
+                    used_cpu = true;
+                    rc = cpu_crop_nv12(frame, x0, y0, cw, ch, source_bytes, err);
+                }
+            }
             output_stores_.emplace_back(output_count_, 0.0f);
             if (rc != 0) {
                 clear_outputs(outs, n); return -1;
             }
-            // RGA writes the RKNN native input through its device mapping. Make
-            // that write visible to the RKNN CPU view before rknn_run; the
-            // default input cache handling must not obscure the device result.
-            if (rknn_mem_sync(ctx_, input_mem_, RKNN_MEMORY_SYNC_FROM_DEVICE) != RKNN_SUCC) {
-                err = "rknn_mem_sync(stage2 RGA input from device) failed";
+            // RGA writes via device DMA, so RKNN needs FROM_DEVICE. The CPU
+            // fallback writes input_mem_->virt_addr directly and must flush
+            // TO_DEVICE (FROM_DEVICE would discard the freshly written pixels).
+            const auto sync_mode = used_cpu ? RKNN_MEMORY_SYNC_TO_DEVICE
+                                            : RKNN_MEMORY_SYNC_FROM_DEVICE;
+            if (rknn_mem_sync(ctx_, input_mem_, sync_mode) != RKNN_SUCC) {
+                err = used_cpu ? "rknn_mem_sync(stage2 CPU input to device) failed"
+                               : "rknn_mem_sync(stage2 RGA input from device) failed";
                 clear_outputs(outs, n); return -1;
             }
             if (run_output(outs[i], output_stores_.back(), err) != 0) {
@@ -354,6 +381,121 @@ private:
         x1 = std::min(x1, even_floor(f.w)); y1 = std::min(y1, even_floor(f.h));
         if (x1 <= x0 || y1 <= y0) { err = "rknn stage2 crop is empty after NV12 alignment"; return false; }
         return true;
+    }
+
+    int cpu_crop_nv12(const FrameBuf& f, int x0, int y0, int w, int h,
+                      size_t source_bytes, std::string& err) {
+        if (f.dmabuf_fd < 0 || f.w <= 0 || f.h <= 0 || (f.w % 2) != 0 ||
+            (f.h % 2) != 0 || f.stride < f.w || (f.stride % 2) != 0 ||
+            x0 < 0 || y0 < 0 || w <= 0 || h <= 0 || x0 > f.w - w || y0 > f.h - h) {
+            err = "rknn stage2 CPU crop geometry is invalid";
+            return -1;
+        }
+        const int hstride = f.hstride ? f.hstride : f.h;
+        if (hstride < f.h || (hstride % 2) != 0) {
+            err = "rknn stage2 CPU crop hstride is invalid";
+            return -1;
+        }
+        size_t required_bytes = 0;
+        if (!nv12_storage_bytes(f.w, f.h, f.stride, hstride, required_bytes) ||
+            source_bytes < required_bytes) {
+            err = "rknn stage2 CPU crop source bytes invalid";
+            return -1;
+        }
+        const size_t stride = static_cast<size_t>(f.stride);
+        if (stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(hstride)) {
+            err = "rknn stage2 CPU crop plane offset overflow";
+            return -1;
+        }
+        const size_t uv_offset = stride * static_cast<size_t>(hstride);
+        if (!input_mem_ || !input_mem_->virt_addr || spec_.in_w <= 0 || spec_.in_h <= 0 ||
+            input_stride_ < spec_.in_w) {
+            err = "rknn stage2 CPU crop destination buffer invalid";
+            return -1;
+        }
+        const size_t dst_stride = static_cast<size_t>(input_stride_) * 3u;
+        if (static_cast<size_t>(spec_.in_h) > input_mem_->size / dst_stride) {
+            err = "rknn stage2 CPU crop destination buffer too small";
+            return -1;
+        }
+        struct stat st{};
+        int st_rc = -1;
+        while ((st_rc = fstat(f.dmabuf_fd, &st)) != 0 && errno == EINTR) {}
+        if (st_rc != 0) {
+            err = "rknn stage2 CPU crop fstat failed: errno=" + std::to_string(errno);
+            return -1;
+        }
+        if ((S_ISREG(st.st_mode) || st.st_size > 0) &&
+            (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < source_bytes)) {
+            err = "rknn stage2 CPU crop source file smaller than NV12 layout";
+            return -1;
+        }
+        void* mapped = mmap(nullptr, source_bytes, PROT_READ, MAP_SHARED, f.dmabuf_fd, 0);
+        if (mapped == MAP_FAILED) {
+            err = "rknn stage2 CPU crop mmap failed: errno=" + std::to_string(errno);
+            return -1;
+        }
+        struct UnmapGuard {
+            void* ptr;
+            size_t len;
+            ~UnmapGuard() { munmap(ptr, len); }
+        } unmap_guard{mapped, source_bytes};
+        auto sync_dmabuf = [&](uint64_t flags, const char* phase) -> bool {
+            dma_buf_sync sync{};
+            sync.flags = flags;
+            while (ioctl(f.dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync) != 0) {
+                if (errno == EINTR || errno == EAGAIN) continue;
+                err = std::string("rknn stage2 CPU crop DMA_BUF_IOCTL_SYNC(") + phase +
+                      ") failed: errno=" + std::to_string(errno);
+                return false;
+            }
+            return true;
+        };
+        if (!sync_dmabuf(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, "START")) {
+            return -1;
+        }
+        const uint8_t* y_plane = static_cast<const uint8_t*>(mapped);
+        const uint8_t* uv_plane = y_plane + uv_offset;
+        auto sample_rgb = [&](int px, int py, float out[3]) {
+            const float yv = static_cast<float>(
+                y_plane[static_cast<size_t>(py) * stride + static_cast<size_t>(px)]) - 16.0f;
+            const size_t uv_idx = static_cast<size_t>(py / 2) * stride + static_cast<size_t>(px & ~1);
+            const float uv = static_cast<float>(uv_plane[uv_idx]) - 128.0f;
+            const float vv = static_cast<float>(uv_plane[uv_idx + 1]) - 128.0f;
+            const float base = 1.16438356f * yv;
+            out[0] = std::clamp(base + 1.59602678f * vv, 0.0f, 255.0f);
+            out[1] = std::clamp(base - 0.39176229f * uv - 0.81296765f * vv, 0.0f, 255.0f);
+            out[2] = std::clamp(base + 2.01723214f * uv, 0.0f, 255.0f);
+        };
+        uint8_t* dst = static_cast<uint8_t*>(input_mem_->virt_addr);
+        for (int y = 0; y < spec_.in_h; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(h) /
+                             static_cast<float>(spec_.in_h) - 0.5f;
+            const int sy0 = std::clamp(static_cast<int>(std::floor(fy)), 0, h - 1);
+            const int sy1 = std::min(sy0 + 1, h - 1);
+            const float ay = std::clamp(fy - static_cast<float>(sy0), 0.0f, 1.0f);
+            for (int x = 0; x < spec_.in_w; ++x) {
+                const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(w) /
+                                 static_cast<float>(spec_.in_w) - 0.5f;
+                const int sx0 = std::clamp(static_cast<int>(std::floor(fx)), 0, w - 1);
+                const int sx1 = std::min(sx0 + 1, w - 1);
+                const float ax = std::clamp(fx - static_cast<float>(sx0), 0.0f, 1.0f);
+                float p00[3], p01[3], p10[3], p11[3];
+                sample_rgb(x0 + sx0, y0 + sy0, p00);
+                sample_rgb(x0 + sx1, y0 + sy0, p01);
+                sample_rgb(x0 + sx0, y0 + sy1, p10);
+                sample_rgb(x0 + sx1, y0 + sy1, p11);
+                uint8_t* d = dst + static_cast<size_t>(y) * dst_stride + static_cast<size_t>(x) * 3u;
+                for (int c = 0; c < 3; ++c) {
+                    const float top = p00[c] + (p01[c] - p00[c]) * ax;
+                    const float bot = p10[c] + (p11[c] - p10[c]) * ax;
+                    const uint8_t value = static_cast<uint8_t>(std::clamp(
+                        static_cast<int>(std::lround(top + (bot - top) * ay)), 0, 255));
+                    d[spec_.bgr ? (2 - c) : c] = value;
+                }
+            }
+        }
+        return sync_dmabuf(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ, "END") ? 0 : -1;
     }
 
     int rga_crop(const FrameBuf& f, int x, int y, int w, int h, std::string& err) {
