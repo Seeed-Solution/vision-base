@@ -16,11 +16,22 @@ snapshots. Behaviour knobs come from the environment:
   ``FAKE_CAPS_FILE`` pointing to a JSON file read on each startup, for
   cross-restart capability tests).
 - ``FAKE_ADD_LOG``: append every received ``add`` stream JSON line to this file.
+- ``FAKE_ANALYZERS_LOG``: same for the ``analyzers`` of every ``add``.
 - ``FAKE_REJECT_STREAM=<id>``: answer ``ok:false`` to ``add`` for that
   stream_id (optionally only while ``FAKE_REJECT_FILE`` exists), used to
   exercise add rollback and replay isolation.
 - ``FAKE_DEAF=1``: send hello, then stop reading the IPC socket entirely
   (the "child alive but not draining its socket" case).
+- ``FAKE_OVERSIZE=N``: answer the N-th ``snapshot`` with a VBR1 header that
+  declares one byte more than the 16 MiB limit, and no body; earlier ones get
+  no answer.
+- ``FAKE_STUCK=1``: after that header, or once the connection is gone, sleep
+  forever instead of exiting. ``FAKE_STUCK=kill`` also ignores SIGTERM.
+
+A ``configure_analyzer`` config may carry ``"fake": "reject"`` (answer
+``ok:false``), ``"fake": "hang"`` (never answer) or ``"fake": "hangup"`` (close
+the connection). With ``"oversize": true`` the answer and an oversize VBR1
+header leave in one write.
 
 Usage: ``python fake_runtime.py --ipc-fd N``
 """
@@ -28,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import struct
 import sys
 import threading
@@ -42,18 +54,28 @@ HDR = struct.Struct("<4sI")
 BODY = struct.Struct("<IQd4i3fBBHffBBH")
 DET = struct.Struct("<5fiI")
 
+OVERSIZE = HDR.pack(b"VBR1", 16 * 1024 * 1024 + 1)
+
 _write_lock = threading.Lock()
+_snapshots = 0
 _lines_read = 0
 _stop = threading.Event()
 
 
-def send_record(magic: bytes, body: bytes) -> None:
+def send_record(magic: bytes, body: bytes, tail: bytes = b"") -> None:
     with _write_lock:
-        os.write(FD, HDR.pack(magic, len(body)) + body)
+        os.write(FD, HDR.pack(magic, len(body)) + body + tail)
 
 
-def send_control(obj: dict) -> None:
-    send_record(b"VBC1", json.dumps(obj, separators=(",", ":")).encode())
+def leave() -> None:
+    """The connection is over: exit, or play a child that never does."""
+    while os.environ.get("FAKE_STUCK"):
+        time.sleep(60)
+    os._exit(0)
+
+
+def send_control(obj: dict, tail: bytes = b"") -> None:
+    send_record(b"VBC1", json.dumps(obj, separators=(",", ":")).encode(), tail)
 
 
 def send_hello() -> None:
@@ -77,13 +99,14 @@ def send_hello() -> None:
                   "attr_names": [], "stage2_ready": False, "pid": os.getpid()})
 
 
-def send_reply(req: str, ok: bool, applied=None, error: str = "") -> None:
+def send_reply(req: str, ok: bool, applied=None, error: str = "",
+               tail: bytes = b"") -> None:
     obj = {"op": "reply", "req": req, "ok": ok}
     if ok:
         obj["applied"] = applied or {}
     else:
         obj["error"] = error
-    send_control(obj)
+    send_control(obj, tail)
 
 
 def send_state(idx: int, state: str, error: str = "") -> None:
@@ -135,7 +158,7 @@ def emit_frames(idx: int, fps: float) -> None:
 
 
 def handle_line(line: bytes) -> None:
-    global _lines_read
+    global _lines_read, _snapshots
     msg = json.loads(line.decode("utf-8"))
     _lines_read += 1
     crash_after = int(os.environ.get("FAKE_CRASH_AFTER", "0") or 0)
@@ -148,6 +171,10 @@ def handle_line(line: bytes) -> None:
         if add_log:
             with open(add_log, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(msg["stream"]) + "\n")
+        if os.environ.get("FAKE_ANALYZERS_LOG"):
+            with open(os.environ["FAKE_ANALYZERS_LOG"], "a",
+                      encoding="utf-8") as fh:
+                fh.write(json.dumps(msg["analyzers"]) + "\n")
         idx = int(msg["stream"]["index"])
         reject = os.environ.get("FAKE_REJECT_STREAM", "")
         marker = os.environ.get("FAKE_REJECT_FILE", "")
@@ -167,12 +194,31 @@ def handle_line(line: bytes) -> None:
     elif op == "set_threshold":
         send_reply(req, True, {"value": msg.get("value")})
     elif op == "configure_analyzer":
+        fake = msg["config"].get("fake")
+        tail = OVERSIZE if msg["config"].get("oversize") else b""
+        if fake == "hang":
+            return
+        if fake == "hangup":
+            with _write_lock:
+                os.close(FD)
+            leave()
+        if fake == "reject":
+            send_reply(req, False, error="synthetic rejection", tail=tail)
+            return
         send_reply(req, True, {"stream_index": msg.get("stream_index"),
-                               "name": msg.get("name")})
+                               "name": msg.get("name")}, tail=tail)
     elif op == "infer_image":
         send_reply(req, True, {"text": "AB", "mean_conf": 0.9,
                                "min_char_conf": 0.8, "w": 64, "h": 32,
                                "infer_ms": 0.1})
+    elif op == "snapshot" and os.environ.get("FAKE_OVERSIZE"):
+        _snapshots += 1
+        if _snapshots < int(os.environ["FAKE_OVERSIZE"]):
+            return
+        with _write_lock:
+            os.write(FD, OVERSIZE)
+        if os.environ.get("FAKE_STUCK"):
+            leave()
     elif op == "snapshot":
         meta = {"req": req, "stream_index": msg.get("stream_index", 0),
                 "seq": msg.get("seq", 0), "track_id": msg.get("track_id", 0),
@@ -202,6 +248,8 @@ def stats_loop() -> None:
 def main() -> None:
     if FD < 0:
         sys.exit("usage: fake_runtime.py --ipc-fd N")
+    if os.environ.get("FAKE_STUCK") == "kill":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if os.environ.get("FAKE_EXIT_BEFORE_HELLO"):
         os._exit(1)
     if os.environ.get("FAKE_NO_HELLO"):
@@ -217,14 +265,19 @@ def main() -> None:
         try:
             chunk = os.read(FD, 65536)
         except OSError:
-            os._exit(0)
+            leave()
         if not chunk:
-            os._exit(0)
+            leave()
         buf += chunk
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
             if line.strip():
-                handle_line(line)
+                try:
+                    handle_line(line)
+                except OSError:         # the peer hung up mid-answer
+                    if not os.environ.get("FAKE_STUCK"):
+                        raise
+                    leave()
 
 
 if __name__ == "__main__":

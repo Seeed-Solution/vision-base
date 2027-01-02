@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -32,6 +33,10 @@ class RuntimeGone(Exception):
 
 
 _ALIGN = {0: "center", 1: "top_left"}
+
+# Largest VBR1 body accepted. The header's u32 would otherwise let one bad
+# length make the reader buffer up to 4 GiB.
+MAX_FRAME_BODY = 16 * 1024 * 1024
 
 
 def _major_minor(version: str) -> tuple[int, int]:
@@ -96,6 +101,9 @@ class RuntimeClient:
         self._req_ids = itertools.count(1)
         self._hello_event = threading.Event()
         self._closed = False
+        # How long the reader lets a child that closed the connection exit by
+        # itself before it is terminated; stop() may extend it.
+        self._exit_grace_s = 5.0
 
     # ------------------------------------------------------------------ start
 
@@ -203,6 +211,7 @@ class RuntimeClient:
 
     def stop(self, timeout_s: float = 5.0) -> None:
         """Clean stop; SIGTERM after timeout, SIGKILL 2 s later (§6.4)."""
+        self._exit_grace_s = max(self._exit_grace_s, timeout_s)
         try:
             self.request("stop", timeout_s)
         except (TimeoutError, RuntimeError_, RuntimeGone, RuntimeError, OSError):
@@ -298,7 +307,8 @@ class RuntimeClient:
         sock = self._sock
         buf = b""
         assert sock is not None
-        while True:
+        desynced = False
+        while not desynced:
             try:
                 chunk = sock.recv(65536)
             except OSError:
@@ -314,6 +324,14 @@ class RuntimeClient:
                 except wire.WireError:
                     buf = b""
                     break
+                if magic == wire.MAGIC_FRAME and n > MAX_FRAME_BODY:
+                    # Record boundaries can no longer be trusted: stop parsing
+                    # and take the EOF path below (waiters, on_exit, restart).
+                    self.last_wire_error = (
+                        f"VBR1 body of {n} bytes exceeds {MAX_FRAME_BODY}")
+                    self._close_socket()
+                    desynced = True
+                    break
                 if len(buf) < 8 + n:
                     break
                 body = buf[8:8 + n]
@@ -322,7 +340,12 @@ class RuntimeClient:
                     self._dispatch(magic, body)
                 except Exception:
                     pass  # decode errors: drop record, keep the connection
-        # EOF: fail all pending waiters, report exit code.
+        # The connection is over: fail all pending waiters, report exit code.
+        # A missing socket means this side hung up (oversize or unexpected
+        # record), so the child gets little time to notice. Closing before the
+        # waiters are collected leaves no request behind that nobody answers.
+        grace_s = 1.0 if self._sock is None else self._exit_grace_s
+        self._close_socket()
         self._hello_event.set()  # unblock start() if hello never arrived
         with self._pending_lock:
             entries = list(self._pending.values())
@@ -330,7 +353,7 @@ class RuntimeClient:
         for e in entries:
             e.error = RuntimeGone("runtime closed connection")
             e.event.set()
-        code = self.proc.wait() if self.proc is not None else -1
+        code = self._reap(grace_s)
         # Only post-hello exits go to on_exit; pre-hello failures surface as
         # start() raising and are counted by the caller exactly once.
         if self.hello is None:
@@ -339,6 +362,25 @@ class RuntimeClient:
             self.on_exit(code)
         except Exception:
             pass
+
+    def _reap(self, grace_s: float) -> int:
+        """Collect the child in bounded time, by force if it does not exit.
+
+        Runs on the reader thread, so it must not call ``stop``/``kill``, which
+        join that thread. Popen allows both to signal and wait concurrently.
+        """
+        if self.proc is None:
+            return -1
+        for wait_s, escalate in ((grace_s, self.proc.terminate),
+                                 (2.0, self.proc.kill)):
+            try:
+                return self.proc.wait(wait_s)
+            except subprocess.TimeoutExpired:
+                escalate()
+        try:
+            return self.proc.wait(2.0)
+        except subprocess.TimeoutExpired:       # stuck in the kernel
+            return -signal.SIGKILL
 
     def _dispatch(self, magic: bytes, body: bytes) -> None:
         if magic == wire.MAGIC_FRAME:
@@ -408,7 +450,9 @@ class RuntimeClient:
         elif op == "reply":
             req = obj.get("req")
             with self._pending_lock:
-                entry = self._pending.get(req)
+                # Taken out here, not by the requester: a disconnect right after
+                # this reply must not overwrite an answer already given.
+                entry = self._pending.pop(req, None)
             if entry is not None:
                 entry.data = obj
                 entry.event.set()

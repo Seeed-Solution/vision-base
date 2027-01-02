@@ -5,6 +5,7 @@ runs against the real vb-runtime + synthetic backend via VB_RUNTIME_BIN.
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sys
@@ -13,8 +14,9 @@ import time
 
 import pytest
 
-from vision_base.hooks import EchoApp, StreamContext
-from vision_base.runtime_client import RuntimeGone
+from late_reply import consume_replies_after
+from vision_base.hooks import ConfigureError, EchoApp, StreamContext
+from vision_base.runtime_client import RuntimeClient, RuntimeGone
 from vision_base.shard import Shard
 from vision_base.types import StreamSpec
 
@@ -738,3 +740,236 @@ def test_file_url_replay_rejected_on_downgraded_runtime_while_rtsp_keeps_running
     finally:
         cleanup_env(old)
         shard.stop()
+
+
+# ------------------------------------------------ replay isolation, VBR1 limit
+
+
+def received_adds(log) -> list:
+    """Analyzers of every ``add`` the child processes received."""
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+@pytest.mark.parametrize("source", ["initial", "reconfigured"])
+@pytest.mark.parametrize("failure", ["reject", "hang"])
+def test_replay_ignores_caller_edits_and_failed_configure(
+        source, failure, tmp_path):
+    """A restart replays what the runtime last accepted, even if the app edits
+    its own dict in place and the edited config is then refused or times out."""
+    def config(gap):
+        return {"min_gap_s": gap, "classes": [1],
+                "roi": [[0, 0], [1, 0], [1, 1]]}
+
+    log = tmp_path / "adds"
+    mine = config(1.0)
+    accepted = config(1.0)
+    app = RecordingApp(snapshot=False)
+    app.analyzers = lambda spec: [{"name": "stage2", "config": mine}]
+    shard, old = make_shard(app, FakePublisher(), env={"FAKE_FPS": "10",
+                                 "FAKE_ANALYZERS_LOG": str(log)})
+    try:
+        start_ready(shard)
+        shard.add_stream(StreamSpec("cam-0", "fake://"))
+        ctx = shard.contexts[0]
+        if source == "reconfigured":
+            mine = config(2.0)
+            accepted = config(2.0)
+            ctx.configure_analyzer("stage2", mine)
+        mine["min_gap_s"] = 9.0
+        mine["classes"].append(7)
+        mine["roi"][0][0] = 0.5
+        mine["fake"] = failure
+        with pytest.raises(ConfigureError if failure == "reject"
+                           else TimeoutError):
+            ctx.configure_analyzer("stage2", mine, timeout_s=1.0)
+        os.kill(shard._client.pid, signal.SIGKILL)
+        wait_for(lambda: len(received_adds(log)) >= 2, timeout_s=15, what="replayed add")
+        assert received_adds(log)[1] == [{"name": "stage2", "config": accepted}]
+    finally:
+        cleanup_env(old)
+        shard.stop()
+
+
+def test_analyzer_configs_are_isolated_in_both_directions():
+    """Edits made while the request is in flight, or to the returned list, do
+    not reach the saved configs."""
+    mine = {"roi": [[0, 0]]}
+
+    class EditsDuringRequest:
+        def request(self, op, timeout_s, **fields):
+            mine["roi"].append([1, 1])
+            return {"ok": True, "applied": {}}
+
+    app = RecordingApp(snapshot=False)
+    app.analyzers = lambda spec: [{"name": "zone", "config": {"z": [1]}}]
+    ctx = StreamContext(0, StreamSpec("cam-0", "fake://"), EditsDuringRequest())
+    ctx.configure_analyzer("stage2", mine)
+    expected = [{"name": "zone", "config": {"z": [1]}},
+                {"name": "stage2", "config": {"roi": [[0, 0]]}}]
+    returned = ctx.analyzer_configs(app)
+    assert returned == expected
+    returned[0]["config"]["z"].clear()
+    returned[1]["config"]["roi"].clear()
+    assert ctx.analyzer_configs(app) == expected
+
+
+@pytest.mark.parametrize("stuck", ["", "1"])
+def test_oversize_frame_restarts_the_runtime(stuck):
+    app = RecordingApp(snapshot=False)
+    shard, old = make_shard(app, FakePublisher(),
+                            env={"FAKE_FPS": "10", "FAKE_OVERSIZE": "1",
+                                 "FAKE_STUCK": stuck})
+    try:
+        start_ready(shard)
+        shard.add_stream(StreamSpec("cam-0", "fake://"))
+        wait_for(lambda: ("cam-0", "running") in app.states)
+        first = shard._client
+        with pytest.raises(RuntimeGone):        # the waiter is released
+            shard.contexts[0].request_snapshot(timeout_s=5.0)
+        assert "exceeds" in first.last_wire_error
+        wait_for(lambda: app.states.count(("cam-0", "running")) >= 2,
+                 timeout_s=15, what="stream running again")
+        assert shard._client is not first
+        assert shard.runtime_restarts == 1
+        assert first.proc.returncode == (-signal.SIGTERM if stuck else 0)
+        first._reader.join(5)
+        assert not first._reader.is_alive()
+    finally:
+        cleanup_env(old)
+        shard.stop()
+
+
+@pytest.mark.parametrize("backoff", [0.0, 0.3])
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "timed out",
+                                     "unanswered"])
+def test_replay_waits_for_the_outcome_of_a_configure(
+        outcome, backoff, tmp_path, monkeypatch):
+    """The runtime goes away right after (or instead of) its answer, and the
+    caller is held between getting the outcome and saving it until the restart
+    has asked for the configs to replay."""
+    log = tmp_path / "adds"
+    decided, replaying, replay_read = (threading.Event() for _ in range(3))
+    read_early = []
+    real_request = RuntimeClient.request
+
+    def held_request(self, op, timeout_s, **fields):
+        try:
+            return real_request(self, op, timeout_s, **fields)
+        finally:
+            if op == "configure_analyzer":
+                decided.set()
+                assert replaying.wait(10)
+                # Returns at once if nothing makes the replay wait for us.
+                read_early.append(replay_read.wait(0.5))
+
+    monkeypatch.setattr(RuntimeClient, "request", held_request)
+    app = RecordingApp(snapshot=False)
+    app.analyzers = lambda spec: [{"name": "zone", "config": {"z": 1}}]
+    shard, old = make_shard(app, FakePublisher(), backoff=backoff,
+                            env={"FAKE_FPS": "10",
+                                 "FAKE_ANALYZERS_LOG": str(log)})
+    try:
+        start_ready(shard)
+        shard.add_stream(StreamSpec("cam-0", "fake://"))
+        ctx, first = shard.contexts[0], shard._client
+        real_configs = ctx.analyzer_configs
+
+        def observed_configs(hooks):
+            replaying.set()
+            configs = real_configs(hooks)
+            replay_read.set()
+            return configs
+
+        ctx.analyzer_configs = observed_configs
+        # Answer and oversize header leave the child in one write, and the
+        # answer is only looked at once the reader has handled both.
+        config = {"z": 2, "oversize": True}
+        if outcome == "refused":
+            config["fake"] = "reject"
+        elif outcome in ("timed out", "unanswered"):
+            config["fake"] = "hang"
+        if outcome != "timed out":
+            consume_replies_after(first._reader, monkeypatch)
+        result = []
+
+        def configure():
+            try:
+                result.append(ctx.configure_analyzer(
+                    "zone", config,
+                    timeout_s=0.3 if outcome == "timed out" else 20.0))
+            except Exception as exc:
+                result.append(exc)
+
+        caller = threading.Thread(target=configure, daemon=True)
+        caller.start()
+        if outcome == "timed out":
+            assert decided.wait(10)
+            os.kill(first.pid, signal.SIGKILL)
+        elif outcome == "unanswered":
+            wait_for(lambda: first._pending, what="request in flight")
+            os.kill(first.pid, signal.SIGKILL)
+        caller.join(20)
+        wait_for(lambda: len(received_adds(log)) >= 2, what="replayed add")
+        if outcome == "accepted":
+            assert result == [{"stream_index": 0, "name": "zone"}]
+        else:
+            kind, text = {"refused": (ConfigureError, "synthetic rejection"),
+                          "timed out": (TimeoutError, "timed out"),
+                          "unanswered": (ConfigureError, "runtime restarting"),
+                          }[outcome]
+            assert type(result[0]) is kind and text in str(result[0])
+        kept = config if outcome == "accepted" else {"z": 1}
+        assert received_adds(log)[1] == [{"name": "zone", "config": kept}]
+        assert received_adds(log)[1] == ctx.analyzer_configs(app)
+        assert read_early == [False]
+        assert shard.runtime_restarts == 1
+    finally:
+        cleanup_env(old)
+        shard.stop()
+
+
+def test_configure_waits_for_another_within_its_own_timeout():
+    entered, release = threading.Event(), threading.Event()
+    budgets = []
+
+    class SlowRuntime:
+        def request(self, op, timeout_s, **fields):
+            budgets.append(timeout_s)
+            if fields["name"] == "slow":
+                entered.set()
+                assert release.wait(10)
+                raise RuntimeGone("gone")
+            return {"applied": {}}
+
+    ctx = StreamContext(0, StreamSpec("cam-0", "fake://"), SlowRuntime())
+    slow_error, started = [], []
+
+    def slow():
+        try:
+            ctx.configure_analyzer("slow", {}, timeout_s=10.0)
+        except ConfigureError as exc:
+            slow_error.append(exc)
+
+    def queued():
+        started.append(time.monotonic())
+        ctx.configure_analyzer("queued", {"q": 1}, timeout_s=10.0)
+
+    first = threading.Thread(target=slow, daemon=True)
+    first.start()
+    assert entered.wait(10)
+    began = time.monotonic()
+    with pytest.raises(TimeoutError):
+        ctx.configure_analyzer("late", {}, timeout_s=0.2)
+    assert 0.2 <= time.monotonic() - began < 2.0
+    assert len(budgets) == 1                            # "late" was never sent
+    second = threading.Thread(target=queued, daemon=True)
+    second.start()
+    wait_for(lambda: started and time.monotonic() - started[0] >= 0.3)
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert len(slow_error) == 1                         # and the lock is free
+    assert len(budgets) == 2 and budgets[1] <= 9.75     # waiting was deducted
+    app = RecordingApp(snapshot=False)
+    app.analyzers = lambda spec: []
+    assert ctx.analyzer_configs(app) == [{"name": "queued", "config": {"q": 1}}]

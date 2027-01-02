@@ -4,6 +4,8 @@ state lives in ``ctx.state`` and is never shared across streams.
 """
 from __future__ import annotations
 
+import copy
+import threading
 import time
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
@@ -42,6 +44,9 @@ class StreamContext:
         self._runtime = runtime
         self._analyzers: dict[str, dict] = {}   # latest successful configs
         self._base_analyzers: list[dict] | None = None   # hooks.analyzers(spec)
+        # Held from sending a configure until its outcome is saved, so that a
+        # restart never replays the configs of a moment in between.
+        self._configs_lock = threading.Lock()
 
     def request_snapshot(self, seq: int = 0, track_id: int = 0, crop: bool = True,
                          max_side: int = 640, timeout_s: float = 3.0) -> tuple[dict, bytes]:
@@ -51,17 +56,25 @@ class StreamContext:
 
     def configure_analyzer(self, name: str, config: dict,
                            timeout_s: float = 3.0) -> dict:
+        # Copied before sending, so the config replayed after a restart is the
+        # one the runtime accepted even if the caller edits its dict later.
+        sent = copy.deepcopy(config)
+        deadline = time.monotonic() + timeout_s
+        if not self._configs_lock.acquire(timeout=max(0.0, timeout_s)):
+            raise TimeoutError("configure_analyzer timed out waiting for "
+                               "another configure on this stream")
         try:
-            reply = self._runtime.request("configure_analyzer", timeout_s,
+            reply = self._runtime.request("configure_analyzer",
+                                          max(0.0, deadline - time.monotonic()),
                                           stream_index=self.index, name=name,
-                                          config=config)
+                                          config=sent)
+            self._analyzers[name] = sent
         except RuntimeError_ as e:
             raise ConfigureError(str(e)) from e
         except RuntimeGone as e:
             raise ConfigureError("runtime restarting") from e
-        except TimeoutError:
-            raise
-        self._analyzers[name] = config
+        finally:
+            self._configs_lock.release()
         return reply.get("applied", reply)
 
     def analyzer_configs(self, hooks: "AppHooks") -> list[dict]:
@@ -73,22 +86,26 @@ class StreamContext:
         the app reconfigured one of them, so the next vb-runtime restart
         replayed an incomplete set.
         """
-        if self._base_analyzers is None:
-            self._base_analyzers = [dict(a) for a in hooks.analyzers(self.spec)]
+        if self._base_analyzers is None:    # app code: call it without the lock
+            self._base_analyzers = [copy.deepcopy(dict(a))
+                                    for a in hooks.analyzers(self.spec)]
+        with self._configs_lock:
+            # Saved configs are never edited in place, only replaced.
+            configured = dict(self._analyzers)
         out: list[dict] = []
         overridden: set[str] = set()
         for entry in self._base_analyzers:
             name = entry.get("name")
-            if name in self._analyzers:
-                out.append({"name": name, "config": self._analyzers[name]})
+            if name in configured:
+                out.append({"name": name, "config": configured[name]})
                 overridden.add(name)
             else:
                 out.append({"name": name, "config": entry.get("config", {})})
         # analyzers configured before/without being in hooks.analyzers(spec)
-        for name, config in self._analyzers.items():
+        for name, config in configured.items():
             if name not in overridden:
                 out.append({"name": name, "config": config})
-        return out
+        return copy.deepcopy(out)   # editing the result must not change a replay
 
 
 @runtime_checkable
