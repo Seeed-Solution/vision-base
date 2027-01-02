@@ -1,0 +1,48 @@
+{
+  "schema": "vb.base-release/1",
+  "target": "rk",
+  "platform": "linux/arm64",
+  "image": {
+    "repo": "sensecraft-missionpack.seeed.cn/solution/vb-base-rk",
+    "tag": "0.3.0-826e692d",
+    "digest": "sha256:51bd466bc662a1c5522468e4ca70105751faf24dfd87a07945ba03a59ef79edd",
+    "config_digest": "sha256:8e1b82e4968bceff39daffe0b9ee0b17dcefdfd65fd8cf2f607d13a984b22929"
+  },
+  "source": {
+    "repo": "Seeed-Solution/vision-base",
+    "commit": "826e692d189c653ccdeea32a129a73e6a9f99239",
+    "tag": "v0.3.0",
+    "dockerfile_sha256": "49f24423b5f850918bba4cf95b52e3daddb3b210fd6899832cb1bef98ffaa5f6"
+  },
+  "system_image": "debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251",
+  "runtime": {
+    "sha256": "8764f5817a6b0eb2d23781bdeb0899e9ccb7b0a75adbc3c40ee1c05ec4ef92bb",
+    "version": "0.3.0 tls:on"
+  },
+  "acceptance": {
+    "device": "Radxa ROCK 5T (RK3588, 16GB), librknnrt 2.3.2, NPU driver 0.9.8",
+    "steps": "non-privileged read-only container with exact RK3588 device nodes and host-gst-runtime mounts: stage2 embedding (P1/P2/L1/A1/C1/K1) vs ONNX CPU and direct RKNN, live reconfigure refusals, edge_security 9-output yolov8n (fp16/int8, class_activation none/sigmoid, classes [0], report_inference accelerator/total), controlled file:// loop and URL redaction, SIGKILL recovery, retail/fall compatibility smoke; after publication: read back by tag and digest from the registry and verified all layers",
+    "result": "PASS on radxa (vb-runtime bit-identical to 29eb2fff binary 8764f5817a6b0eb2d23781bdeb0899e9ccb7b0a75adbc3c40ee1c05ec4ef92bb): RGA_BLIT_FAIL_COUNT=0, stage2_errors=0, dmesg RGA/DMA errors=0, cls=4 false positives=0, even-aligned small-crop cosine w<48 p50=0.9965 (min 0.9714) and 48<=w<68 p50=0.9955 (min 0.9519) with 0 below 0.95, ES_fp16_none_c0 4-way matrix (p1 fast-mode=TRUE vs probeA fast-mode=FALSE) all 6 pairs 120/120 bit-exact, p1:A1 vs probeA:A1 38/38 bit-exact boxes and embeddings, K1 3 live reconfigs refused and SIGKILL restarted strictly once; plus v0.3.0 baseline checks (L1 cos 0.9882-0.9987, direct RKNN 0.999994, file:// & redaction 0 leaks, retail/fall smoke 0 errors). Published and verified by tag and digest (v0.2.1 intact)."
+  },
+  "sdk": {
+    "rknn": "2.3.2"
+  },
+  "inputs": {
+    "rknn_api.h": {
+      "url": "https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v2.3.2/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h",
+      "sha256": "c48e11a6f41b451a5fd1e4ad774ea60252d3d94f78bee9b21ea3d21b21deba9a"
+    },
+    "librknnrt.so": {
+      "url": "https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v2.3.2/rknpu2/runtime/Linux/librknn_api/aarch64/librknnrt.so",
+      "sha256": "d31fc19c85b85f6091b2bd0f6af9d962d5264a4e410bfb536402ec92bac738e8"
+    },
+    "librga.so": {
+      "url": "https://raw.githubusercontent.com/airockchip/librga/fb3357d09008222bc5e27bdaadf74a0c5ea4c86e/libs/Linux/gcc-aarch64/librga.so",
+      "sha256": "3da1413445885420abf00821640ec8a37289ec176fe4ffeee0de5f68418ed50e"
+    },
+    "onnxruntime": {
+      "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-aarch64-1.20.1.tgz",
+      "sha256": "ae4fedbdc8c18d688c01306b4b50c63de3445cdf2dbd720e01a2fa3810b8106a"
+    }
+  }
+}

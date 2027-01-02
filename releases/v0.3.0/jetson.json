@@ -1,0 +1,34 @@
+{
+  "schema": "vb.base-release/1",
+  "target": "jetson",
+  "platform": "linux/arm64",
+  "image": {
+    "repo": "sensecraft-missionpack.seeed.cn/solution/vb-base-jetson",
+    "tag": "0.3.0-826e692d",
+    "digest": "sha256:904f6e3c7041741570919c94d611c1e54c615e4781a2894a15970d50b495e90d",
+    "config_digest": "sha256:7651308100bdad7777e9d3b74f3a0877cb3357a022517c8cdc1c37ff73121d9d"
+  },
+  "source": {
+    "repo": "Seeed-Solution/vision-base",
+    "commit": "826e692d189c653ccdeea32a129a73e6a9f99239",
+    "tag": "v0.3.0",
+    "dockerfile_sha256": "1fe796fc922f2f29cfc7d4cae2a785837ee6ac0934bd2a27c50b7234d8221905"
+  },
+  "system_image": "docker.m.daocloud.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02",
+  "runtime": {
+    "sha256": "72d570badcbf1d6d118c7f7d460d77707c6260b7d20a966e8baaa76ceeff0d6b",
+    "version": "0.3.0 tls:on"
+  },
+  "acceptance": {
+    "device": "Jetson Orin Nano 8GB, L4T R36.4.3",
+    "steps": "this image: embedding stream on TensorRT against ONNX CPU, SIGKILL recovery, refused live reconfigure, ctest; image built the same way from 86aa64eb (no Jetson or Python source change since): YOLOv8 class selection, report_lost/report_inference, controlled file:// loop and redaction, retail and fire-smoke apps on 0.2.1 and 0.3.0; after publication: read back by tag and digest from the registry and verified all layers",
+    "result": "pass; ctest 39/40, offline fails on the JetPack host because nvv4l2decoder outranks avdec_h264 and passes with the NVIDIA GStreamer plugins hidden"
+  },
+  "sdk": {
+    "l4t": "R36.4.3",
+    "cuda": "12.6.68",
+    "tensorrt": "10.3.0.30",
+    "build_command": "cmake -S core-cpp/vb -B build/trt -G Ninja -DCMAKE_BUILD_TYPE=Release -DVB_BACKENDS=trt -DVB_WITH_GST=ON -DVB_WITH_JPEG=ON -DVB_WITH_TLS=ON -DCMAKE_CUDA_ARCHITECTURES=87 && cmake --build build/trt",
+    "artifact_image": "sha256:1f5fcb012ec1c15840e65ec0c437c935c937b98e4591e9a4488a6a72d72ccdb1"
+  }
+}
