@@ -127,7 +127,7 @@ public:
         if (!codec_elements(spec_, codec, err)) return false;
         if (spec_.url.rfind("rtsp://", 0) != 0 && spec_.url.rfind("rtsps://", 0) != 0) {
             err = "rknn source: only rtsp:// or controlled file:/// urls are supported (got '" +
-                  spec_.url + "')";
+                  redact_url(spec_.url) + "')";
             return false;
         }
         return true;
@@ -463,7 +463,7 @@ std::unique_ptr<FrameSource> make_mpp_source(const StreamSpec& s, std::string& e
     auto src = std::make_unique<MppSource>(s);
     if (!src->preflight(err)) {
         std::fprintf(stderr, "rknn source: %s (%s)\n",
-                     err.empty() ? "pipeline refused" : err.c_str(), s.url.c_str());
+                     err.empty() ? "pipeline refused" : err.c_str(), redact_url(s.url).c_str());
         return nullptr;
     }
     return src;

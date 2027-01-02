@@ -703,6 +703,13 @@
       "decoder": {
        "additionalProperties": false,
        "properties": {
+        "class_activation": {
+         "default": "sigmoid",
+         "enum": [
+          "none",
+          "sigmoid"
+         ]
+        },
         "class_groups": {
          "default": null,
          "items": {
@@ -713,6 +720,18 @@
           "minItems": 2,
           "type": "array"
          },
+         "type": [
+          "array",
+          "null"
+         ]
+        },
+        "classes": {
+         "default": null,
+         "items": {
+          "minimum": 0,
+          "type": "integer"
+         },
+         "minItems": 1,
          "type": [
           "array",
           "null"
@@ -830,6 +849,13 @@
       "options": {
        "default": {},
        "type": "object"
+      },
+      "report_inference": {
+       "default": "total",
+       "enum": [
+        "total",
+        "accelerator"
+       ]
       },
       "score_threshold": {
        "default": 0.35,
@@ -1345,6 +1371,10 @@
        "default": 1,
        "minimum": 1,
        "type": "integer"
+      },
+      "report_lost": {
+       "default": true,
+       "type": "boolean"
       }
      },
      "type": "object"

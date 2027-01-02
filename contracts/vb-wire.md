@@ -31,7 +31,7 @@ to the `.json` (float tolerance ≤ 1e-6). Truncated records raise `WireError`.
 | 56 | u8 | align (0 = center, 1 = top-left) |
 | 57 | u8 | kpt_per_det (0 or 17) |
 | 58 | u16 | n_det |
-| 60 | f32 | inference_ms (preprocess + inference + postprocess) |
+| 60 | f32 | inference_ms (preprocess + inference + postprocess; the inference call alone with `backend.report_inference: "accelerator"`) |
 | 64 | f32 | queue_delay_ms (inference start − capture) |
 | 68 | u8 | attr_per_det (total analyzer attrs) |
 | 69 | u8 | reserved = 0 |

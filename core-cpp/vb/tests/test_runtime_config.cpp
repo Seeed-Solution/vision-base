@@ -2,6 +2,7 @@
 // (backend.align, backend.nms_threshold, native.jpeg_quality) with the same
 // messages as vision_base/config.py, and accepts the defaults or absent keys.
 #include <string>
+#include <utility>
 
 #include "check.h"
 #include "vb/json.h"
@@ -86,5 +87,47 @@ int main() {
                               {"type": "yolox", "class_groups": [[2]]}}})"),
                 "backend.decoder: class_groups must be an array of disjoint groups of at "
                 "least two class ids in 0..79");
+
+    CHECK(parse(R"({"backend": {"name": "synthetic"}})").report_lost);
+    CHECK(!parse(R"({"backend": {"name": "synthetic"},
+                     "tracker": {"report_lost": false}})").report_lost);
+    for (const char* bad : {"null", "0", "\"no\""})
+        CHECK_STREQ(load_err((std::string(R"({"backend": {"name": "synthetic"}, "tracker": {"report_lost": )") +
+                              bad + "}}").c_str()),
+                    "tracker.report_lost: must be a boolean");
+    for (auto [mode, accelerator] : {std::pair{"total", false}, std::pair{"accelerator", true}})
+        CHECK(parse((std::string(R"({"backend": {"name": "synthetic", "report_inference": ")") +
+                     mode + "\"}}").c_str()).report_accelerator_ms == accelerator);
+    CHECK(!parse(R"({"backend": {"name": "synthetic"}})").report_accelerator_ms);
+    for (const char* bad : {"null", "true", "\"npu\""})
+        CHECK_STREQ(load_err((std::string(R"({"backend": {"name": "synthetic", "report_inference": )") +
+                              bad + "}}").c_str()),
+                    "backend.report_inference: must be 'total' or 'accelerator'");
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "decoder":
+                              {"type": "yolov8_dfl", "class_activation": "none", "classes": [0, 7]}}})"),
+                "");
+    // Every backend refuses what a decoder would refuse, also one without.
+    const std::pair<const char*, const char*> refused[] = {
+        {R"("type": "yolox", "classes": [0])",
+         "decoder: classes only applies to yolov8 and yolov8_dfl"},
+        {R"("type": "yolo_pose", "classes": [0])",
+         "decoder: classes only applies to yolov8 and yolov8_dfl"},
+        {R"("type": "classify", "classes": [0])",
+         "decoder: classes only applies to yolov8 and yolov8_dfl"},
+        {R"("type": "yolov8", "classes": [])",
+         "decoder: classes must be a non-empty array of distinct class ids in 0..79"},
+        {R"("type": "yolov8_dfl", "num_classes": 1, "class_activation": "none")",
+         "decoder: class_activation \"none\" needs num_classes other than 1 and 4*reg_max"},
+        {R"("type": "yolov8_dfl", "strides": [8, 16, 16], "class_activation": "none")",
+         "decoder: class_activation \"none\" needs distinct strides"},
+        {R"("classes": [0])", "decoder: config must be an object with a \"type\" string"},
+    };
+    for (const char* name : {"synthetic", "cpu", "rknn", "trt", "hailo"})
+        for (auto [decoder, want] : refused)
+            CHECK_STREQ(load_err((std::string(R"({"backend": {"name": ")") + name +
+                                  R"(", "decoder": {)" + decoder + "}}}").c_str()), want);
+    // A config without the new keys is not decoded here, as before.
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "decoder":
+                              {"type": "yolo_pose", "keypoints": 0, "strides": [8, 8]}}})"), "");
     return 0;
 }

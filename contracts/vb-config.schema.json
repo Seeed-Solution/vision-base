@@ -65,6 +65,8 @@
         "score_threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.35,
           "description": "Minimum detection score for streams that do not set streams[].score_threshold." },
         "nms_threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.45 },
+        "report_inference": { "enum": ["total", "accelerator"], "default": "total",
+          "description": "inference_ms of every frame record: total adds pre- and postprocessing, accelerator is the inference call alone. Statistics always use total." },
         "options": { "type": "object", "default": {} },
         "decoder": {
           "type": "object",
@@ -79,6 +81,11 @@
             "class_groups": { "type": ["array", "null"], "default": null,
               "items": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "type": "integer", "minimum": 0 } },
               "description": "Disjoint groups of class ids that NMS and the tracker treat as one class, e.g. [[2, 5, 7]] for COCO car/bus/truck." },
+            "class_activation": { "enum": ["none", "sigmoid"], "default": "sigmoid",
+              "description": "yolov8_dfl only. none: the class maps already hold probabilities and every stride has a class-sum map; num_classes must not be 1 or 4*reg_max, and strides must be distinct." },
+            "classes": { "type": ["array", "null"], "default": null,
+              "minItems": 1, "uniqueItems": true, "items": { "type": "integer", "minimum": 0 },
+              "description": "yolov8 and yolov8_dfl only. Class ids that compete for a detection; the others are ignored before NMS. null means all." },
             "grid_center_activation": { "enum": ["none", "sigmoid"], "default": "sigmoid",
                                          "description": "Raw YOLOX grid center activation; only applies when strides tile the output canvas." },
             "keypoints": { "type": "integer", "minimum": 0, "default": 17 },
@@ -125,7 +132,9 @@
         "max_lost_s": { "type": "number", "minimum": 0, "default": 0.0 },
         "min_hits": { "type": "integer", "minimum": 1, "default": 1 },
         "class_aware": { "type": "boolean", "default": true },
-        "anchor": { "enum": ["center", "bottom_center"], "default": "center" }
+        "anchor": { "enum": ["center", "bottom_center"], "default": "center" },
+        "report_lost": { "type": "boolean", "default": true,
+          "description": "false leaves tracks without a detection in the current frame out of the frame record. Analyzers and snapshots still see them." }
       }
     },
     "analyzers": {

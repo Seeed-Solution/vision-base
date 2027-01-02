@@ -167,6 +167,13 @@ struct RuntimeConfig {
     // at add(). Read from the same key config.py validates (§6.11 classify
     // requires it to be false), so validation and execution agree (A4).
     bool tracker_enabled = true;
+    // tracker.report_lost: false leaves tracks without a detection in this
+    // frame (misses > 0) out of the frame record. Analyzers, stage2 and
+    // snapshots see them either way.
+    bool report_lost = true;
+    // backend.report_inference "accelerator": the frame record's inference_ms
+    // is the inference call alone, without pre- and postprocessing.
+    bool report_accelerator_ms = false;
     std::vector<std::string> plugin_paths;  // preloaded analyzer plugins
     int snapshot_ring = 2;
     DevConfig dev;                          // §6.12 dev-mode tensor passthrough

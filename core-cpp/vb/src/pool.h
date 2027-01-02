@@ -20,6 +20,12 @@ bool vbr1_counts_ok(size_t kpt_per_det, size_t attr_per_det, std::string& err);
 void interleave_attrs(const float* scratch, size_t n_tracks, size_t n_attr,
                       size_t total_attrs, size_t attr_off, float* out);
 
+// Frame-record position of every entry of `alive`, kNoSlot for a track that
+// report_lost=false leaves out. Anything that refers to a detection of the
+// record by index has to go through this map.
+constexpr size_t kNoSlot = static_cast<size_t>(-1);
+std::vector<size_t> record_slots(const std::vector<Track>& alive, bool report_lost);
+
 class ContextPool {
 public:
     explicit ContextPool(Runtime* rt) : rt_(rt) {}

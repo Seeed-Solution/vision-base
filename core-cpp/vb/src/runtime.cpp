@@ -233,6 +233,11 @@ bool check_supported_values(const Json& j, std::string& err) {
                 return false;
             }
         }
+        auto ri = backend.find("report_inference");
+        if (ri != backend.end() && *ri != "total" && *ri != "accelerator") {
+            err = "backend.report_inference: must be 'total' or 'accelerator'";
+            return false;
+        }
         auto dec = backend.find("decoder");
         if (dec != backend.end() && !dec->is_null()) {
             if (!dec->is_object()) {
@@ -242,7 +247,7 @@ bool check_supported_values(const Json& j, std::string& err) {
             static const char* const kKnownDecoderKeys[] = {
                 "type", "num_classes", "reg_max", "strides",
                 "keypoints", "top_k", "softmax", "grid_center_activation",
-                "class_groups",
+                "class_groups", "class_activation", "classes",
             };
             for (auto it = dec->begin(); it != dec->end(); ++it) {
                 bool known = false;
@@ -333,6 +338,7 @@ RuntimeConfig RuntimeConfig::from_json(const Json& j, std::string& err,
             }
             c.score_threshold = static_cast<float>(v);
         }
+        c.report_accelerator_ms = backend.value("report_inference", "total") == "accelerator";
         auto stage2 = j.find("stage2");
         if (stage2 != j.end() && !stage2->is_null()) {
             if (!stage2->is_object()) { err = "stage2 must be an object"; return c; }
@@ -372,6 +378,12 @@ RuntimeConfig RuntimeConfig::from_json(const Json& j, std::string& err,
             !parse_class_groups(*dec, dec->value("num_classes", 80), "backend.decoder",
                                 c.tracker.class_groups, err))
             return c;
+        // Backends without a decoder (synthetic) would ignore these keys: build
+        // one here, so that every backend refuses what a decoder refuses.
+        if (dec != backend.end() && dec->is_object() &&
+            (dec->contains("class_activation") || dec->contains("classes")) &&
+            !make_decoder(dec->dump(), err))
+            return c;
         auto tr = j.find("tracker");
         if (tr != j.end() && tr->is_object()) {
             // §6.6: tracker.enabled is the single key config.py validates
@@ -405,6 +417,14 @@ RuntimeConfig RuntimeConfig::from_json(const Json& j, std::string& err,
                     return c;
                 }
                 c.tracker.class_aware = ca->get<bool>();
+            }
+            auto rl = tr->find("report_lost");
+            if (rl != tr->end()) {
+                if (!rl->is_boolean()) {
+                    err = "tracker.report_lost: must be a boolean";
+                    return c;
+                }
+                c.report_lost = rl->get<bool>();
             }
             std::string anchor = json_get_str(*tr, "anchor", "center");
             c.tracker.anchor = (anchor == "bottom_center") ? TrackerConfig::BottomCenter

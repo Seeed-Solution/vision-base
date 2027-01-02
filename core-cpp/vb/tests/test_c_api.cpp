@@ -297,6 +297,9 @@ void test_tracker_class_groups() {
     }
     CHECK(vb_pipe_create(R"({"tracker":{"class_groups":[[2]]}})", err, sizeof(err)) == nullptr);
     CHECK(std::string(err).find("tracker: class_groups must be") != std::string::npos);
+    // The C ABI always reports lost tracks: the key belongs to vb-runtime.
+    CHECK(vb_pipe_create(R"({"tracker":{"report_lost":false}})", err, sizeof(err)) == nullptr);
+    CHECK(std::string(err).find("unknown key: report_lost") != std::string::npos);
 }
 
 void test_tracker_and_removed_buffer() {

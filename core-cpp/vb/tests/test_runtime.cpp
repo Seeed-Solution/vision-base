@@ -399,6 +399,140 @@ std::string build_plugin(const std::string& dir, const std::string& name,
     return so;
 }
 
+// ---- scripted backend for the frame-record options -------------------------
+// First inference: tracks A, B and C. Every later one: only B and C.
+
+struct TickSource : FrameSource {
+    std::vector<uint8_t> px = std::vector<uint8_t>(64 * 48 * 3);
+    uint64_t seq = 0;
+    bool open(std::string&) override { return true; }
+    int read(FrameBuf& f, int) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        f = FrameBuf();
+        f.seq = seq++;
+        f.t_mono_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        f.w = 64;
+        f.h = 48;
+        f.stride = 64 * 3;
+        f.host = px.data();
+        return kReadFrame;
+    }
+    void close() override {}
+    const char* decode_path() const override { return "test"; }
+};
+
+struct LostTrackContext : InferenceContext {
+    int calls = 0;
+    int infer(const FrameBuf* const*, size_t n, float, float, DetectionResult* out,
+              std::string&) override {
+        for (size_t k = 0; k < n; ++k, ++calls) {
+            out[k] = DetectionResult();
+            out[k].geom.scale = 1.0f;
+            out[k].preprocess_ms = 1.0f;
+            out[k].inference_ms = 2.0f;
+            out[k].postprocess_ms = 4.0f;
+            for (int i = calls == 0 ? 0 : 1; i < 3; ++i) {
+                Detection d{};
+                d.cx = 0.2f + 0.3f * i;
+                d.cy = 0.5f;
+                d.w = d.h = 0.1f;
+                d.score = 0.9f;
+                d.class_id = i;
+                d.kpt_offset = static_cast<uint32_t>(out[k].kpts.size());
+                d.kpt_count = 1;
+                out[k].dets.push_back(d);
+                out[k].kpts.push_back(Keypoint{d.cx, d.cy, 0.5f});
+            }
+        }
+        return 0;
+    }
+};
+
+struct LostTrackBackend : Backend {
+    const char* name() const override { return "test"; }
+    Caps caps() const override { return Caps(); }
+    std::pair<int, int> model_hw() const override { return {48, 64}; }
+    std::string model_sha256() const override { return ""; }
+    std::unique_ptr<FrameSource> create_source(const StreamSpec&, std::string&) override {
+        return std::make_unique<TickSource>();
+    }
+    std::unique_ptr<InferenceContext> create_context(int, std::string&) override {
+        return std::make_unique<LostTrackContext>();
+    }
+};
+
+// The second frame record, in which track A is lost, and the number of boxes
+// the snapshot ring kept for the newest frame.
+std::pair<WireFrameRec, size_t> lost_track_record(const Json& extra, const std::string& plugin) {
+    Writer w;
+    Capture cap;
+    cap.install(w);
+    RuntimeConfig cfg = cfg_for(extra);
+    cfg.plugin_paths = {plugin};
+    Runtime rt(std::make_unique<LostTrackBackend>(), cfg, w);
+    std::mutex mu;
+    std::vector<WireFrameRec> recs;
+    rt.on_frame_rec = [&](const WireFrameRec& r) {
+        std::lock_guard<std::mutex> lk(mu);
+        recs.push_back(r);
+    };
+    std::string err;
+    CHECK(rt.start(err));
+    rt.handle_line(add_line(0, "test://", Json::array({Json{{"name", "plugin:tp_a"},
+                                                            {"config", Json::object()}}})));
+    CHECK(wait_reply(cap, "r-0").at("ok").get<bool>());
+    const auto s = rt.stream(0);
+    CHECK(s != nullptr);
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lk(mu);
+        return recs.size() >= 3;
+    }));
+    rt.stop();
+    w.stop();
+    CHECK(recs[0].dets.size() == 3);
+    CHECK(!s->ring.empty());
+    // Statistics keep the full time whatever the record reports.
+    CHECK_NEAR(s->metrics.to_json(0).at("inference_ms_p50").get<double>(), 7.0, 1e-5);
+    return {recs[1], s->ring.back().boxes.size()};
+}
+
+void test_record_slots() {
+    std::vector<Track> alive(3);  // A, B, C
+    alive[0].misses = 1;
+    const size_t picked[2] = {2, 1};  // a consumer picks C, then B
+    const auto all = record_slots(alive, true), seen = record_slots(alive, false);
+    CHECK(all[picked[0]] == 2 && all[picked[1]] == 1);
+    CHECK(seen[picked[0]] == 1 && seen[picked[1]] == 0);
+    CHECK(seen[0] == kNoSlot);
+    alive[0].misses = 0;
+    alive[1].misses = 2;
+    CHECK(record_slots(alive, false) == (std::vector<size_t>{0, kNoSlot, 1}));
+    CHECK(record_slots({}, false).empty());
+}
+
+void test_frame_record_options(const std::string& plugin) {
+    const auto [all, all_boxes] = lost_track_record(Json::object(), plugin);
+    CHECK(all.dets.size() == 3 && all.kpts.size() == 9 && all.attrs.size() == 6);
+    CHECK(all.inference_ms == 7.0f);
+
+    const auto [seen, seen_boxes] = lost_track_record(
+        Json{{"tracker", {{"report_lost", false}}},
+             {"backend", {{"name", "test"}, {"report_inference", "accelerator"}}}}, plugin);
+    CHECK(seen.inference_ms == 2.0f);
+    CHECK(seen.dets.size() == 2 && seen.kpt_per_det == 1 && seen.attr_per_det == 2);
+    CHECK(seen.kpts.size() == 6 && seen.attrs.size() == 4);
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK(seen.dets[i].class_id == static_cast<int>(i) + 1);
+        CHECK(seen.dets[i].track_id == all.dets[i + 1].track_id);
+        CHECK(seen.kpts[i * 3] == seen.dets[i].cx);
+        CHECK(seen.attrs[i * 2] == 10.0f + static_cast<float>(seen.dets[i].track_id));
+        CHECK(seen.attrs[i * 2 + 1] == 110.0f + static_cast<float>(seen.dets[i].track_id));
+    }
+    // Everything else still sees the lost track.
+    CHECK(all_boxes == 3 && seen_boxes == 3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -411,6 +545,8 @@ int main(int argc, char** argv) {
         size_t slash = a0.find_last_of('/');
         if (slash != std::string::npos) prog_dir = a0.substr(0, slash);
     }
+
+    test_record_slots();
 
     // ---- 1) B1: malformed control lines fail, the process survives --------
     {
@@ -666,6 +802,8 @@ int main(int argc, char** argv) {
             cc_ok = false;
             std::printf("plugin end-to-end: SKIP (no working cc)\n");
         } else {
+            test_frame_record_options(so_a);
+            std::printf("frame record report_lost/report_inference: OK\n");
             Writer w;
             Capture cap;
             cap.install(w);

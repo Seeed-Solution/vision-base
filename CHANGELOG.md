@@ -27,6 +27,13 @@ entries stay there.
   called on a thread that then ended.
 - A control reply that arrived just before a disconnect is no longer reported as
   `RuntimeGone`.
+- New optional config keys; without them nothing changes:
+  `backend.decoder.class_activation` and `backend.decoder.classes` (YOLOv8),
+  `tracker.report_lost`, `backend.report_inference`. See
+  [docs/extending.md](docs/extending.md).
+- The Rockchip source no longer writes RTSP credentials to stderr or into its
+  error when it refuses a stream. Errors about a controlled `file://` URL no
+  longer contain the path, in every source.
 
 ## 0.2.1 (2027-01-01)
 

@@ -9,6 +9,8 @@
 // pair box [4*reg_max,H,W] + cls [nc,H,W] (RKNN/Hailo style export). Each
 // direction's reg_max bins get softmax'd and expectation-reduced to a
 // distance in strides; x0 = (gx+0.5-l)*stride etc.; cls is sigmoid.
+// With class_activation "none" a stride is box + cls + [1,H,W] class sum and
+// cls already holds probabilities (rknn_model_zoo export); the sum is not used.
 //
 // yolo_pose: the layouts of the pose decoders that §6.11 consolidates here.
 //   A (split DFL pose head, one tensor set per stride; skeleton per the M3
@@ -64,6 +66,19 @@ void best_class(const float* cls_scores, int nc, float& best, int& best_idx) {
             best_idx = c;
         }
 }
+
+// best_class over `ids` only.
+void best_of(const float* scores, const std::vector<int>& ids, float& best, int& best_idx) {
+    best_idx = ids.front();
+    for (int c : ids)
+        if (scores[c] > scores[best_idx]) best_idx = c;
+    best = scores[best_idx];
+}
+
+// How far outside [0,1] an int8 output may dequantize and still be a
+// probability: about two and a half steps of 1/255, an engineering margin that
+// has not been measured on a board. Logits are far outside.
+constexpr float kActivatedTol = 0.01f;
 
 // DFL expectation over `rm` bins strided by `plane` floats. False when a bin
 // or the resulting distance is not finite: NaN bins poison the softmax, and
@@ -170,7 +185,10 @@ public:
             }
             float s;
             int cid;
-            best_class(cls.data(), nc, s, cid);
+            if (spec_.classes.empty())
+                best_class(cls.data(), nc, s, cid);
+            else
+                best_of(cls.data(), spec_.classes, s, cid);
             // D4: the finiteness test runs before the threshold comparison.
             if (!std::isfinite(s) || !std::isfinite(cx) || !std::isfinite(cy) ||
                 !std::isfinite(w) || !std::isfinite(h)) {
@@ -212,13 +230,11 @@ public:
         }
         if (!check_canvas(model_w, model_h, "yolov8_dfl decoder", err)) return false;
         const int nc = spec_.num_classes, rm = spec_.reg_max;
-        // stride -> {box, cls, H, W}; combined tensors fill both slots.
-        struct Level {
-            const float* box = nullptr;
-            const float* cls = nullptr;
-            int64_t H = 0, W = 0;
-        };
         std::map<int, Level> levels;
+        if (spec_.class_scores_activated) {
+            if (!group_triplets(outs, n, model_w, model_h, levels, err)) return false;
+            return decode_selected(levels, model_w, model_h, score, nms_th, out, err);
+        }
         for (size_t i = 0; i < n; ++i) {
             const TensorView& t = outs[i];
             if (!check_view(t, "yolov8_dfl decoder", err)) return false;
@@ -281,6 +297,14 @@ public:
                              ? t.data + 4 * static_cast<size_t>(rm) * H * W
                              : t.data;
             }
+        }
+        if (!spec_.classes.empty()) {
+            for (const auto& entry : levels)
+                if (!entry.second.box || !entry.second.cls) {
+                    err = "yolov8_dfl decoder: incomplete box/cls tensors for a stride";
+                    return false;
+                }
+            return decode_selected(levels, model_w, model_h, score, nms_th, out, err);
         }
         out.dets.clear();
         out.kpts.clear();
@@ -349,6 +373,126 @@ public:
     }
 
 private:
+    // One stride's maps; a combined tensor fills both slots.
+    struct Level {
+        const float* box = nullptr;
+        const float* cls = nullptr;
+        int64_t H = 0, W = 0;
+    };
+
+    // class_activation "none": exactly one box, cls and class-sum map for every
+    // configured stride, in any order.
+    bool group_triplets(const TensorView* outs, size_t n, int model_w, int model_h,
+                        std::map<int, Level>& levels, std::string& err) const {
+        const std::string want = "yolov8_dfl decoder: class_activation \"none\" needs one "
+                                 "box, cls and class-sum output per stride";
+        // Strides are distinct and no role is taken twice below, so this count
+        // leaves none missing.
+        if (n != 3 * spec_.strides.size()) {
+            err = want;
+            return false;
+        }
+        std::map<int, bool> sums;
+        for (size_t i = 0; i < n; ++i) {
+            const TensorView& t = outs[i];
+            if (!check_view(t, "yolov8_dfl decoder", err)) return false;
+            const int stride = t.dims.size() == 3
+                ? match_stride(spec_, model_w, model_h, t.dims[1], t.dims[2]) : 0;
+            if (stride == 0) {
+                err = want;
+                return false;
+            }
+            Level& lv = levels[stride];
+            lv.H = t.dims[1];
+            lv.W = t.dims[2];
+            bool taken = true;  // also for a channel count that fits no role
+            if (t.dims[0] == 4LL * spec_.reg_max) {
+                taken = lv.box != nullptr;
+                lv.box = t.data;
+            } else if (t.dims[0] == spec_.num_classes) {
+                taken = lv.cls != nullptr;
+                lv.cls = t.data;
+            } else if (t.dims[0] == 1) {
+                taken = sums[stride];
+                sums[stride] = true;
+            }
+            if (taken) {
+                err = want;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Scores first, boxes only for cells above the threshold. Used when the
+    // config selects classes or declares activated scores; a cell counts as
+    // dropped when a value it was judged by is not finite.
+    bool decode_selected(const std::map<int, Level>& levels, int model_w, int model_h,
+                         float score, float nms_th, DetectionResult& out,
+                         std::string& err) const {
+        std::vector<int> ids = spec_.classes;
+        for (int c = 0; spec_.classes.empty() && c < spec_.num_classes; ++c) ids.push_back(c);
+        out.dets.clear();
+        out.kpts.clear();
+        size_t dropped = 0;
+        for (const auto& [stride, lv] : levels) {
+            const size_t plane = static_cast<size_t>(lv.H) * lv.W;
+            for (size_t cell = 0; cell < plane; ++cell) {
+                bool finite = true;
+                float s = -1.0f, dist[4] = {};
+                int cid = 0;
+                for (int c : ids) {
+                    float v = lv.cls[static_cast<size_t>(c) * plane + cell];
+                    if (!spec_.class_scores_activated) {
+                        v = sigmoid(v);
+                    } else if (std::isfinite(v)) {
+                        if (v < -kActivatedTol || v > 1.0f + kActivatedTol) {
+                            out.dets.clear();
+                            err = "yolov8_dfl decoder: class_activation is \"none\" but the "
+                                  "class scores are not probabilities";
+                            return false;
+                        }
+                        v = std::min(1.0f, std::max(0.0f, v));
+                    }
+                    if (!std::isfinite(v)) {
+                        finite = false;
+                        break;
+                    }
+                    if (v > s) {
+                        s = v;
+                        cid = c;
+                    }
+                }
+                if (finite && s <= score) continue;
+                for (int d = 0; d < 4 && finite; ++d)
+                    finite = dfl_distance(
+                        lv.box + (static_cast<size_t>(d) * spec_.reg_max) * plane + cell,
+                        spec_.reg_max, plane, dist[d]);
+                if (!finite) {  // D4
+                    ++dropped;
+                    continue;
+                }
+                const int64_t gx = cell % lv.W, gy = cell / lv.W;
+                const float x0 = (gx + 0.5f - dist[0]) * stride;
+                const float x1 = (gx + 0.5f + dist[2]) * stride;
+                const float y0 = (gy + 0.5f - dist[1]) * stride;
+                const float y1 = (gy + 0.5f + dist[3]) * stride;
+                Detection det;
+                det.cx = (x0 + x1) * 0.5f / model_w;
+                det.cy = (y0 + y1) * 0.5f / model_h;
+                det.w = (x1 - x0) / model_w;
+                det.h = (y1 - y0) / model_h;
+                det.score = s;
+                det.class_id = cid;
+                det.track_id = 0;
+                out.dets.push_back(det);
+            }
+        }
+        note_dropped(err, "yolov8_dfl decoder", dropped);
+        nms(out.dets, out.kpts, nms_th, true, spec_.class_groups);
+        return true;
+    }
+
     DecodeSpec spec_;
 };
 

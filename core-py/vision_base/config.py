@@ -16,7 +16,8 @@ SCHEMA_ID = "vb.config/1"
 STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DECODER_TYPES = {"yolox", "yolov8", "yolov8_dfl", "yolo_pose", "classify", "raw"}
 DECODER_KEYS = {"type", "num_classes", "reg_max", "strides", "keypoints",
-                "top_k", "softmax", "grid_center_activation", "class_groups"}
+                "top_k", "softmax", "grid_center_activation", "class_groups",
+                "class_activation", "classes"}
 STAGE2_KEYS = {
     "model_path", "input_hw", "charset", "color", "ctc_layout", "decoder",
     "pad_char", "prob_output", "backend", "fallback_cpu", "scale", "mean",
@@ -41,7 +42,7 @@ DEFAULTS: dict = {
     "state_dir": "/data/vb",
     "tracker": {"enabled": True, "iou_threshold": 0.2, "dist_threshold": 0.15,
                 "max_misses": 15, "max_lost_s": 0.0, "min_hits": 1,
-                "class_aware": True, "anchor": "center"},
+                "class_aware": True, "anchor": "center", "report_lost": True},
     "analyzers": {"plugins": []},
     "mqtt": {"port": 1883, "username": "", "password": "", "tls": False,
              "ca_file": "", "cert_file": "", "key_file": "", "keepalive_s": 30,
@@ -243,6 +244,8 @@ def _check_decoder(backend: dict, tracker: dict, data: dict) -> None:
     _check_int(dec.get("keypoints", 17), "backend.decoder.keypoints", minimum=0)
     _check_int(dec.get("top_k", 1), "backend.decoder.top_k", minimum=1)
     _check_class_groups(dec, t)
+    _check_class_activation(dec, t)
+    _check_classes(dec, t)
     if not isinstance(dec.get("softmax", True), bool):
         _err("backend.decoder.softmax", "must be a boolean")
     if t == "classify" and tracker.get("enabled", True):
@@ -263,6 +266,35 @@ def _check_class_groups(dec: dict, decoder_type: str) -> None:
              f"ids in 0..{n - 1}")
     if groups and decoder_type in ("classify", "raw"):
         _err(path, "only applies to detection decoders")
+
+
+def _check_class_activation(dec: dict, decoder_type: str) -> None:
+    if "class_activation" not in dec:
+        return
+    path, mode = "backend.decoder.class_activation", dec["class_activation"]
+    if mode not in ("none", "sigmoid"):
+        _err(path, "must be 'none' or 'sigmoid'")
+    if decoder_type != "yolov8_dfl":
+        _err(path, "only applies to yolov8_dfl")
+    if mode == "none" and dec.get("num_classes", 80) in (1, 4 * dec.get("reg_max", 16)):
+        _err(path, "'none' needs num_classes other than 1 and 4*reg_max")
+    strides = dec.get("strides", [8, 16, 32])
+    if mode == "none" and len(set(strides)) != len(strides):
+        _err(path, "'none' needs distinct strides")
+
+
+def _check_classes(dec: dict, decoder_type: str) -> None:
+    classes = dec.get("classes")
+    if classes is None:
+        return
+    path, n = "backend.decoder.classes", dec.get("num_classes", 80)
+    if (not isinstance(classes, list) or not classes
+            or any(isinstance(c, bool) or not isinstance(c, int) or not 0 <= c < n
+                   for c in classes)
+            or len(set(classes)) != len(classes)):
+        _err(path, f"must be a non-empty array of distinct class ids in 0..{n - 1}")
+    if decoder_type not in ("yolov8", "yolov8_dfl"):
+        _err(path, "only applies to yolov8 and yolov8_dfl")
 
 
 def _check_dev(data: dict, *, allow_dev: bool) -> None:
@@ -532,6 +564,8 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
     _check_int(tracker["min_hits"], "tracker.min_hits", minimum=1)
     if not isinstance(tracker["class_aware"], bool):
         _err("tracker.class_aware", "must be a boolean")
+    if not isinstance(tracker["report_lost"], bool):
+        _err("tracker.report_lost", "must be a boolean")
     if tracker["anchor"] not in ("center", "bottom_center"):
         _err("tracker.anchor", "must be 'center' or 'bottom_center'")
     _check_decoder(backend, tracker, data)
@@ -560,6 +594,8 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
         _err("mqtt.port", "must be <= 65535")
     _check_str(mqtt.get("client_id", ""), "mqtt.client_id", nonempty=False)
     _check_input(backend)
+    if backend.get("report_inference", "total") not in ("total", "accelerator"):
+        _err("backend.report_inference", "must be 'total' or 'accelerator'")
 
     _check_num(mqtt["keepalive_s"], "mqtt.keepalive_s", lo=1.0)
     _check_num(mqtt["status_interval_s"], "mqtt.status_interval_s", lo=0.1)

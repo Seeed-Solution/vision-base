@@ -157,6 +157,31 @@ AllowDirAnchor& global_anchor() {
 
 }  // namespace
 
+std::string redact_url(const std::string& url) {
+    if (is_file_uri_prefix(url)) return "file:***";
+    const size_t sep = url.find("://");
+    // A "://" that does not end the scheme is part of a secret or a parameter.
+    if (sep != std::string::npos && url.find_first_of(":/?#=@") != sep) return "***";
+    const size_t start = sep == std::string::npos ? 0 : sep + 3;
+    std::string head = url.substr(0, start), rest = url.substr(start);
+    const size_t at = rest.rfind('@');
+    if (at != std::string::npos) {
+        // An '@' past the authority: a password with a raw '/' in front of the
+        // host, or a query value behind it. Nothing tells them apart.
+        if (rest.find_first_of("/?#") < at) return head + "***";
+        head += "***@";
+        rest.erase(0, at + 1);
+    }
+    const size_t tail = rest.find_first_of("?#");
+    if (tail != std::string::npos) rest.replace(tail + 1, std::string::npos, "***");
+    const size_t eq = rest.find('=');
+    if (eq != std::string::npos) {
+        const size_t slash = rest.rfind('/', eq);
+        rest.replace(slash == std::string::npos ? 0 : slash + 1, std::string::npos, "***");
+    }
+    return head + rest;
+}
+
 bool is_file_uri_prefix(const std::string& url) {
     if (url.size() < 5) return false;
     auto lo = [](char c) {
@@ -270,7 +295,7 @@ bool open_controlled_file(const std::string& url, ValidatedFileSource& out, std:
     if (decoded_path.size() <= prefix.size() + 1 ||
         decoded_path.compare(0, prefix.size(), prefix) != 0 ||
         decoded_path[prefix.size()] != '/') {
-        err = "file path outside VB_ALLOW_FILE_DIR: " + decoded_path;
+        err = "file path outside VB_ALLOW_FILE_DIR";
         return false;
     }
     const std::string rel = decoded_path.substr(prefix.size() + 1);
@@ -290,7 +315,7 @@ bool open_controlled_file(const std::string& url, ValidatedFileSource& out, std:
         UniqueFd next(::openat(cur_fd, segs[i].c_str(),
                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (!next) {
-            err = "cannot traverse directory segment '" + segs[i] + "': " +
+            err = std::string("cannot traverse directory of the file path: ") +
                   std::strerror(errno);
             return false;
         }
@@ -301,7 +326,7 @@ bool open_controlled_file(const std::string& url, ValidatedFileSource& out, std:
     const std::string& leaf = segs.back();
     UniqueFd path_fd(::openat(cur_fd, leaf.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
     if (!path_fd) {
-        err = "cannot open file '" + leaf + "': " + std::strerror(errno);
+        err = std::string("cannot open file: ") + std::strerror(errno);
         return false;
     }
     struct stat path_st{};
