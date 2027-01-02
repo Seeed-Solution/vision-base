@@ -14,6 +14,7 @@ import urllib.request
 
 import pytest
 
+from vision_base import __version__
 from vision_base.config import ConfigError, load
 from vision_base.health import build_healthz
 from vision_base.hooks import EchoApp, StreamContext
@@ -261,7 +262,7 @@ wlock, stop, first_run = threading.Lock(), threading.Event(), not os.path.exists
 def send(m, b):
     with wlock: os.write(FD, HDR.pack(m, len(b)) + b)
 def ctl(o): send(b"VBC1", json.dumps(o, separators=(",", ":")).encode())
-ctl({"op": "hello", "runtime_version": "0.2.0-script", "abi": 1,
+ctl({"op": "hello", "runtime_version": "@VERSION@-script", "abi": 1,
      "backend": "rknn-v1" if first_run else "rknn-v2",
      "caps": {"max_contexts": 2, "max_batch": 1, "keypoints": 0, "exclusive_device": False},
      "model_hw": [640, 640], "model_sha256": "0" * 64, "attr_names": [],
@@ -312,7 +313,7 @@ def test_native_exit_clears_last_stats_across_watchdog_timeout_dual_outputs(
     delayed fresh stats, heartbeats keep ticking, shard does not restart, BOTH
     /healthz and vb.status/1 omit stale telemetry while keeping fps=0.0, then recover."""
     script = tmp_path / "delayed_rt.py"
-    script.write_text(_DELAYED_STATS_RUNTIME, encoding="utf-8")
+    script.write_text(_DELAYED_STATS_RUNTIME.replace("@VERSION@", __version__), encoding="utf-8")
     marker = tmp_path / "crashed.flag"
     monkeypatch.setenv("VB_CRASH_MARKER", str(marker))
     monkeypatch.setenv("VB_DELAY_STATS_S", "3.5")

@@ -1,6 +1,6 @@
-"""0.2.0 and 0.2.1 accept each other at the handshake; 0.3.0 is refused.
+"""At the handshake, patch versions mix; 0.3.0 and 0.2.x refuse each other.
 
-tools/check_compat.py repeats the accepted pairs with the real 0.2.0.
+tools/check_compat.py repeats the refusals with the real 0.2.0 and 0.2.1.
 """
 import os
 import sys
@@ -24,14 +24,16 @@ def start(monkeypatch, package, runtime):
         client.kill()
 
 
-@pytest.mark.parametrize("package", ["0.2.0", "0.2.1"])
-@pytest.mark.parametrize("runtime", ["0.2.0", "0.2.1", "0.2.1-fake"])
+@pytest.mark.parametrize("package, runtime", [
+    ("0.2.0", "0.2.1"), ("0.2.1", "0.2.0"), ("0.3.0", "0.3.0"), ("0.3.0", "0.3.0-fake"),
+    ("0.3.0", "0.3.1"), ("0.3.1", "0.3.0")])
 def test_patch_versions_mix(monkeypatch, package, runtime):
     assert start(monkeypatch, package, runtime) == runtime
 
 
 @pytest.mark.parametrize("package, runtime", [
-    ("0.2.1", "0.3.0"), ("0.3.0", "0.2.1"), ("0.2.0", "0.3.0"), ("0.2.1", "0.1.0"), ("0.2.1", "1.2.1")])
+    ("0.3.0", "0.2.0"), ("0.3.0", "0.2.1"), ("0.2.0", "0.3.0"), ("0.2.1", "0.3.0"),
+    ("0.3.0", "0.4.0"), ("0.3.0", "1.3.0")])
 def test_other_minor_or_major_is_refused(monkeypatch, package, runtime):
     with pytest.raises(RuntimeError_, match="major.minor mismatch"):
         start(monkeypatch, package, runtime)
