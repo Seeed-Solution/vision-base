@@ -5,7 +5,15 @@ Entries up to and including 0.2.0 were written in
 lived until it moved here; see [ORIGIN.md](ORIGIN.md). Its retail and dashboard
 entries stay there.
 
-## Unreleased
+## 0.3.0
+
+- **0.3.0 does not mix with 0.2.x.** `vision_base` and `vb-runtime` must both be
+  0.3: any other pair is refused at start with a `major.minor mismatch` error.
+  `find_package(vb 0.2.0)` and `find_package(vb 0.2.1)` refuse 0.3.0; ask for
+  `0.3.0`, and recompile C++ code, as for every release. C programs are not
+  affected: one built with 0.2.0 or 0.2.1 runs with the `libvb_algo_c.so.1` of
+  0.3.0, and the reverse. `tools/check_compat.py` checks all of this against the
+  real 0.2.0 and 0.2.1.
 
 - `tools/vb_release.py register` needs `--tag` and writes it to the entry, after
   checking that the registry resolves it to the verified image. An image verified
