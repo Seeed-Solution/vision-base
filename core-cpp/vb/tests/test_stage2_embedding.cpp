@@ -131,6 +131,13 @@ void test_retry_and_order() {
     CHECK(select_embedding_crops(c, 2.0, one, f, st)[0].alive_index == 2);
     CHECK(select_embedding_crops(c, 2.1, one, f, st)[0].alive_index == 1);
     CHECK(select_embedding_crops(c, 2.2, one, f, st)[0].alive_index == 0);
+    // 0 is unlimited, as in select_crops.
+    auto all = config(); all.max_crops_per_frame = 0;
+    std::vector<EmbeddingCandidate> many;
+    for (uint32_t i = 0; i < 20; ++i) many.push_back({i, det(i + 1, 0.5f, 0.5f)});
+    States unlimited, four;
+    CHECK(select_embedding_crops(many, 1.0, all, f, unlimited).size() == 20);
+    CHECK(select_embedding_crops(many, 1.0, config(), f, four).size() == 4);
     // Equal scores keep the alive order.
     States tie;
     auto t = select_embedding_crops({{3, det(7, 0.2f, 0.5f)}, {5, det(8, 0.8f, 0.5f)}}, 1.0, config(), f, tie);

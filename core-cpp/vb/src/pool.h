@@ -46,6 +46,7 @@ private:
     bool encode_frame_record(StreamState& s, const FrameBuf& f,
                              const DetectionResult& res, const std::vector<Track>& alive,
                              const std::vector<float>& attrs, size_t attr_total,
+                             const std::vector<EmbeddingSample>& embeddings,
                              std::string& err);
 
     Runtime* rt_;

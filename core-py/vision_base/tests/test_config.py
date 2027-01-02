@@ -225,6 +225,24 @@ def test_stage2_analyzers_are_accepted_at_load(tmp_path, name):
     load(str(path))
 
 
+def test_embedding_is_configured_per_stream_only(tmp_path):
+    """The stream block reaches vb-runtime as written, which checks its keys;
+    the top-level block keeps its two text decoders."""
+    config = {"decoder": "embedding", "model_path": "/m.onnx", "input_hw": [256, 128],
+              "dim": 256, "color": "bgr", "normalize": "l2", "min_crop_hw": [32, 16]}
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["streams"] = [{"stream_id": "cam", "url": "synthetic://0", "options": {
+        "analyzers": [{"name": "stage2", "config": config}]}}]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    assert load(str(path)).streams[0]["options"]["analyzers"][0]["config"] == config
+    raw["stage2"] = {"decoder": "embedding", "model_path": "/m.onnx",
+                     "input_hw": [256, 128], "charset": ["", "A"]}
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match="stage2.decoder"):
+        load(str(path))
+
+
 def test_builtin_analyzers_match_native_create_analyzer():
     from vision_base.config import BUILTIN_ANALYZERS, STREAM_SPECIAL_ANALYZERS
     src = (FIXTURES.parents[2] / "core-cpp/vb/src/analyzers/plugin_loader.cpp")
