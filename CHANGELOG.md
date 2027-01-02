@@ -10,6 +10,18 @@ entries stay there.
 - `tools/vb_release.py register` needs `--tag` and writes it to the entry, after
   checking that the registry resolves it to the verified image. An image verified
   as `repo:tag@digest` can no longer be registered; use `repo@digest`.
+- A restart now replays the analyzer configs the runtime last accepted. Before,
+  an app that edited its config dict in place changed what was replayed, even
+  when the edited config had been refused or had timed out. A restart also
+  waits for a `configure_analyzer` in progress on the stream, and concurrent
+  ones on a stream now run one at a time, within each caller's own timeout.
+- `RuntimeClient` disconnects when a VBR1 record declares a body over 16 MiB,
+  instead of buffering up to 4 GiB. The usual restart follows. Other record
+  types are not limited.
+- After any disconnect, a `vb-runtime` that does not exit by itself is
+  terminated, then killed. Before, it blocked the restart for good.
+- A control reply that arrived just before a disconnect is no longer reported as
+  `RuntimeGone`.
 
 ## 0.2.1 (2027-01-01)
 

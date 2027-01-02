@@ -2,15 +2,21 @@
 Python fake native process (tests/fake_runtime.py)."""
 from __future__ import annotations
 
+import json
 import os
+import signal
+import socket
+import struct
 import sys
 import threading
 import time
 
 import pytest
 
-from vision_base import __version__
-from vision_base.runtime_client import RuntimeGone, RuntimeError_, RuntimeClient
+from late_reply import consume_replies_after
+from vision_base import __version__, wire
+from vision_base.runtime_client import (MAX_FRAME_BODY, RuntimeGone,
+                                        RuntimeError_, RuntimeClient)
 from vision_base.types import StreamSpec
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_runtime.py")
@@ -208,3 +214,145 @@ def test_stop_reclaims_child_that_stopped_reading(monkeypatch):
         assert client.proc.poll() is not None    # child reclaimed
     finally:
         client.kill()
+
+
+def test_frame_body_limit_is_inclusive_and_only_for_vbr1():
+    """16 MiB decodes, one byte more disconnects before any body is awaited;
+    VBS1 and VBT1 above the limit still pass."""
+    frames, records = [], []
+    client = make_client(on_frame=lambda idx, res: frames.append(res))
+    dispatch = client._dispatch
+
+    def record(magic, body):
+        records.append((magic, len(body)))
+        if magic == wire.MAGIC_FRAME:
+            dispatch(magic, body)
+
+    client._dispatch = record
+    client._sock, peer = socket.socketpair()
+    reader = threading.Thread(target=client._read_loop, daemon=True)
+    reader.start()
+    # 36792 detections with 107 attributes each fill the limit exactly.
+    fixed = struct.pack("<IQd4i3fBBHffBBH", 0, 1, 0.0, 640, 640, 640, 640,
+                        1.0, 0.0, 0.0, 0, 0, 36792, 0.0, 0.0, 107, 0, 0)
+    over = MAX_FRAME_BODY + 1
+    with peer:
+        peer.sendall(wire.HEADER.pack(wire.MAGIC_FRAME, MAX_FRAME_BODY)
+                     + fixed.ljust(MAX_FRAME_BODY, b"\0"))
+        for magic in (wire.MAGIC_SNAPSHOT, wire.MAGIC_TENSOR):
+            peer.sendall(wire.HEADER.pack(magic, over) + bytes(over))
+        assert reader.is_alive() and client.last_wire_error == ""
+        peer.sendall(wire.HEADER.pack(wire.MAGIC_FRAME, over))
+        reader.join(20)
+        assert not reader.is_alive()
+        assert peer.recv(1) == b""              # our end is closed
+    assert MAX_FRAME_BODY == 16 * 1024 * 1024
+    assert [len(f.detections) for f in frames] == [36792]
+    assert records == [(wire.MAGIC_FRAME, MAX_FRAME_BODY),
+                       (wire.MAGIC_SNAPSHOT, over), (wire.MAGIC_TENSOR, over)]
+    assert str(over) in client.last_wire_error
+
+
+def assert_reaped(client, exits, code):
+    """Reader finished, one exit report, no process or zombie left."""
+    client._reader.join(15)
+    assert not client._reader.is_alive()
+    assert exits == [code] and client.proc.returncode == code
+    with pytest.raises(ProcessLookupError):
+        os.kill(client.pid, 0)
+    assert client._pending == {}
+
+
+@pytest.mark.parametrize("stuck, code", [("1", -signal.SIGTERM),
+                                         ("kill", -signal.SIGKILL)])
+@pytest.mark.parametrize("stop_meanwhile", [False, True])
+def test_oversize_frame_reaps_a_child_that_will_not_exit(
+        stuck, code, stop_meanwhile, monkeypatch):
+    monkeypatch.setenv("FAKE_OVERSIZE", "3")
+    monkeypatch.setenv("FAKE_STUCK", stuck)
+    exits, errors = [], []
+    client = make_client(on_exit=exits.append)
+    client.start(5.0)
+
+    def ask():
+        try:
+            client.snapshot(0, timeout_s=30.0)
+        except Exception as exc:
+            errors.append(exc)
+
+    try:
+        askers = [threading.Thread(target=ask) for _ in range(3)]
+        for t in askers:
+            t.start()
+        for t in askers:
+            t.join(10)
+        assert [type(e) for e in errors] == [RuntimeGone] * 3
+        if stop_meanwhile:
+            client.stop(timeout_s=5.0)
+        assert_reaped(client, exits, code)
+        client.stop(timeout_s=1.0)              # nothing left to do
+        assert exits == [code]
+    finally:
+        client.kill()
+
+
+@pytest.mark.parametrize("cause", ["vbt1", "hangup"])
+def test_other_disconnects_reap_a_child_that_will_not_exit(cause, monkeypatch):
+    """An unexpected VBT1 record, and a child that hangs up but stays alive."""
+    monkeypatch.setenv("FAKE_STUCK", "1")
+    if cause == "vbt1":
+        monkeypatch.setenv("FAKE_DEV_TENSORS", "1")
+    exits = []
+    client = make_client(on_exit=exits.append)
+    client._exit_grace_s = 0.5
+    client.start(5.0)
+    try:
+        add_stream(client)
+        if cause == "hangup":
+            with pytest.raises(RuntimeGone):
+                client.request("configure_analyzer", 10.0, stream_index=0,
+                               name="zone", config={"fake": "hangup"})
+        assert_reaped(client, exits, -signal.SIGTERM)
+    finally:
+        client.kill()
+
+
+def test_replies_survive_a_disconnect_in_the_same_batch(monkeypatch):
+    """Both replies and the oversize header arrive in one read, and no
+    requester runs until the reader has finished."""
+    client = make_client()
+    client._sock, peer = socket.socketpair()
+    reader = threading.Thread(target=client._read_loop, daemon=True)
+
+    consume_replies_after(reader, monkeypatch)
+    results = {}
+
+    def ask(op):
+        try:
+            results[op] = client.request(op, 10.0)["applied"]
+        except Exception as exc:
+            results[op] = exc
+
+    askers = [threading.Thread(target=ask, args=(op,), daemon=True)
+              for op in ("accepted", "refused", "unanswered")]
+    for t in askers:
+        t.start()
+    with peer, peer.makefile("rb") as lines:
+        reqs = {m["op"]: m["req"]
+                for m in (json.loads(lines.readline()) for _ in askers)}
+
+        def reply(op, **fields):
+            body = json.dumps(
+                {"op": "reply", "req": reqs[op], **fields}).encode()
+            return wire.HEADER.pack(wire.MAGIC_CONTROL, len(body)) + body
+
+        peer.sendall(reply("accepted", ok=True, applied={"n": 1})
+                     + reply("refused", ok=False, error="bad config")
+                     + wire.HEADER.pack(wire.MAGIC_FRAME, MAX_FRAME_BODY + 1))
+        reader.start()
+        for t in askers:
+            t.join(10)
+    assert results["accepted"] == {"n": 1}
+    assert type(results["refused"]) is RuntimeError_
+    assert str(results["refused"]) == "bad config"
+    assert type(results["unanswered"]) is RuntimeGone

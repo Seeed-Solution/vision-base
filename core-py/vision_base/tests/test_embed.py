@@ -17,6 +17,7 @@ import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
 from vision_base.embed import Runtime, RuntimeGone
+from vision_base.runtime_client import RuntimeError_
 from vision_base.types import Event, FrameResult
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_runtime.py")
@@ -249,4 +250,37 @@ def test_remove_stream_releases_the_mapping(tmp_path):
         assert rt._contexts["cam-0"] != idx
     finally:
         rt.stop()
+        restore_env(saved)
+
+
+def test_refused_configure_leaves_the_stream_alone(tmp_path):
+    saved = set_env(fake_env())
+    try:
+        with make_rt(tmp_path) as rt:
+            rt.add_stream("cam-0", "fake://0",
+                          analyzers=[{"name": "zone", "config": {"z": 1}}])
+            with pytest.raises(RuntimeError_):
+                rt.configure_analyzer("cam-0", "zone", {"fake": "reject"})
+            assert rt._analyzers[0] == [{"name": "zone", "config": {"z": 1}}]
+            with rt._cv:                        # only frames from now on count
+                rt._items.clear()
+                rt._frame_count = 0
+            assert len(collect(rt, 3)) == 3
+    finally:
+        restore_env(saved)
+
+
+@pytest.mark.parametrize("stuck", ["", "1"])
+def test_oversize_frame_ends_results_with_runtime_gone(tmp_path, stuck):
+    saved = set_env(fake_env(FAKE_OVERSIZE="1", FAKE_STUCK=stuck))
+    try:
+        with make_rt(tmp_path) as rt:
+            rt.add_stream("cam-0", "fake://0")
+            with pytest.raises(RuntimeGone):
+                rt.snapshot("cam-0")
+            with pytest.raises(RuntimeGone):
+                for _ in rt.results(timeout_s=10.0):
+                    pass
+            assert rt._client.proc.returncode is not None
+    finally:
         restore_env(saved)
