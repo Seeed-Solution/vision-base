@@ -171,6 +171,47 @@ def test_add_stream_accepts_valid_network_urls(good_url):
     assert len(ops.calls) == 1 and ops.calls[0][0] == "add_stream"
 
 
+@pytest.mark.parametrize("decoder, accepted", [
+    ("embedding", False), ("ctc", True), ("slot_argmax", True), (None, True)])
+def test_add_stream_cannot_enable_embedding(decoder, accepted):
+    ops = Ops()
+    config = {} if decoder is None else {"decoder": decoder}
+    options = {"analyzers": [{"name": "zone"}, {"name": "stage2", "config": config}]}
+    ack = handle(ops, cmd("r-emb", "add_stream", {
+        "stream_id": "cam-02", "url": "rtsp://x", "options": options}))
+    assert ack["ok"] is accepted
+    assert len(ops.calls) == accepted                # nothing created or saved
+    if accepted:
+        assert ops.calls[0][1]["options"] == options
+    else:
+        assert "embedding" in ack["error"]
+
+
+@pytest.mark.parametrize("with_stage2", [False, True])
+def test_a_plugin_may_have_its_own_decoder_embedding(with_stage2):
+    config = {"decoder": "embedding"}
+    analyzers = [{"name": "my_plugin", "config": config}]
+    if with_stage2:
+        analyzers.append({"name": "stage2", "config": config})
+    ops = Ops()
+    ack = handle(ops, cmd("r-plugin", "add_stream", {
+        "stream_id": "cam-02", "url": "rtsp://x", "options": {"analyzers": analyzers}}))
+    assert ack["ok"] is not with_stage2
+    assert len(ops.calls) == (not with_stage2)
+
+
+@pytest.mark.parametrize("options", [
+    None, [], "x", {"analyzers": None}, {"analyzers": "x"}, {"analyzers": {}},
+    {"analyzers": [None, "x", {}, {"config": None}, {"config": {"decoder": []}},
+                   {"name": ["stage2"], "config": {"decoder": "embedding"}},
+                   {"name": "stage2", "config": {"decoder": []}}]}])
+def test_add_stream_odd_options_do_not_break_the_embedding_check(options):
+    ops = Ops()
+    handle(ops, cmd("r-odd", "add_stream", {
+        "stream_id": "cam-02", "url": "rtsp://x", "options": options}))
+    assert len(ops.calls) == 1
+
+
 def test_add_stream_duplicate_and_capacity():
     ops = Ops()  # starts with cam-01, max 2
     ack = handle(ops, cmd("r5", "add_stream", {"stream_id": "cam-01", "url": "rtsp://x"}))

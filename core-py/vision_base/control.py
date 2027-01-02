@@ -153,6 +153,14 @@ def _validate_remote_stream_url(url: str) -> None:
         raise CommandError("invalid params.url port")
 
 
+def _asks_for_embedding(options) -> bool:
+    analyzers = options.get("analyzers") if isinstance(options, dict) else None
+    return isinstance(analyzers, list) and any(
+        isinstance(a, dict) and a.get("name") == "stage2"
+        and isinstance(a.get("config"), dict)
+        and a["config"].get("decoder") == "embedding" for a in analyzers)
+
+
 def _validate_params(command: str, params) -> None:
     if not isinstance(params, dict):
         raise CommandError("params must be an object")
@@ -164,6 +172,10 @@ def _validate_params(command: str, params) -> None:
         if not url or not isinstance(url, str):
             raise CommandError("params.url is required")
         _validate_remote_stream_url(url)
+        # Extracting features of people is for the local configuration to
+        # enable, not for whoever can publish to the command topic.
+        if _asks_for_embedding(params.get("options")):
+            raise CommandError("stage2 embedding cannot be enabled remotely")
         if "score_threshold" in params and params["score_threshold"] is not None:
             v = params["score_threshold"]
             if not isinstance(v, (int, float)) or isinstance(v, bool) or not 0 <= v <= 1:

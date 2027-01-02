@@ -554,7 +554,7 @@ bool Runtime::start(std::string& err) {
     if (!load_configured_plugins(err)) return false;
     if (!cfg_.stage2_json.empty()) {
         auto image = std::make_unique<StreamState>();
-        if (!configure_stage2(*image, json_parse(cfg_.stage2_json), err, false)) return false;
+        if (!configure_stage2(*image, json_parse(cfg_.stage2_json), err, Stage2Use::Image)) return false;
         image_stage2_ = std::move(image);
         image_ready_ = true;
     }
@@ -989,18 +989,35 @@ void Runtime::add_worker() {
     }
 }
 
-bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& err, bool stream) {
+bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& err, Stage2Use use) {
     StreamState s;
     err.clear();
     try {
         if (!x.is_object())
             throw std::invalid_argument("stage2 config must be an object");
+        const auto dec = x.find("decoder");
+        const bool embedding = dec != x.end() && *dec == "embedding";
+        // Refused before anything is loaded: the chain was built for the other
+        // kind of result, and a running model cannot be told from its successor.
+        if (use == Stage2Use::Reconfigure &&
+            (embedding || target.stage2_decoder == Stage2Decoder::Embedding))
+            throw std::invalid_argument("embedding cannot be changed on a live stream; remove and add the stream");
+        if (embedding && use == Stage2Use::Image)
+            throw std::invalid_argument("embedding is only available per stream");
+        if (embedding && !target.track_enabled)
+            throw std::invalid_argument("embedding requires tracks (tracker.enabled=false)");
         static constexpr const char* kStage2Keys[] = {
             "model_path", "input_hw", "charset", "color", "ctc_layout", "decoder",
             "pad_char", "prob_output", "backend", "fallback_cpu", "scale", "mean",
             "expand", "min_gap_s", "min_score", "max_per_track",
-            "max_crops_per_frame", "classes", "roi",
+            "max_crops_per_frame", "classes", "roi", "dim", "normalize", "min_crop_hw",
         };
+        for (const char* key : {"charset", "ctc_layout", "pad_char", "prob_output", "max_per_track"})
+            if (embedding && x.contains(key))
+                throw std::invalid_argument(std::string("stage2 ") + key + " does not apply to embedding");
+        for (const char* key : {"dim", "normalize", "min_crop_hw"})
+            if (!embedding && x.contains(key))
+                throw std::invalid_argument(std::string("stage2 ") + key + " only applies to embedding");
         for (auto it = x.begin(); it != x.end(); ++it) {
             bool known = false;
             for (const char* key : kStage2Keys) {
@@ -1011,8 +1028,9 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
         }
         if (!x.contains("model_path") || !x.at("model_path").is_string() ||
             !x.contains("input_hw") || !x.at("input_hw").is_array() || x.at("input_hw").size() != 2 ||
-            !x.contains("charset") || !x.at("charset").is_array() || x.at("charset").size() < 2)
-            throw std::invalid_argument("stage2 requires model_path, input_hw and charset");
+            (!embedding && (!x.contains("charset") || !x.at("charset").is_array() || x.at("charset").size() < 2)))
+            throw std::invalid_argument(embedding ? "stage2 embedding requires model_path and input_hw"
+                                                  : "stage2 requires model_path, input_hw and charset");
         auto integer = [](const Json& v, int64_t lo, int64_t hi) -> int {
             if (!v.is_number_integer()) throw std::invalid_argument("stage2 integer required");
             if (v.is_number_unsigned()) {
@@ -1041,7 +1059,22 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
         ss.model_path = x.at("model_path").get<std::string>();
         ss.in_h = integer(x.at("input_hw")[0], 1, 4096);
         ss.in_w = integer(x.at("input_hw")[1], 1, 4096);
-        for (const auto& c : x.at("charset")) {
+        if (embedding) {
+            // color has no safe default here: the wrong order only degrades matches.
+            if (!x.contains("dim") || !x.contains("color"))
+                throw std::invalid_argument("stage2 embedding requires dim and color");
+            s.stage2_dim = integer(x.at("dim"), 1, 2048);
+            const Json norm = x.value("normalize", Json("l2"));
+            if (norm != "l2" && norm != "none") throw std::invalid_argument("stage2 normalize must be l2 or none");
+            s.stage2_l2 = norm == "l2";
+            const Json hw = x.value("min_crop_hw", Json{32, 16});
+            if (!hw.is_array() || hw.size() != 2) throw std::invalid_argument("stage2 min_crop_hw must be [h, w]");
+            s.stage2_filter.min_crop_h = integer(hw[0], 2, 4096);
+            s.stage2_filter.min_crop_w = integer(hw[1], 2, 4096);
+            // A fallback would reuse a model file and scale made for another backend.
+            if (x.value("fallback_cpu", false))
+                throw std::invalid_argument("stage2 fallback_cpu is not available for embedding");
+        } else for (const auto& c : x.at("charset")) {
             if (!c.is_string()) throw std::invalid_argument("stage2 charset must contain strings");
             s.stage2_charset.push_back(c.get<std::string>());
         }
@@ -1050,9 +1083,10 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
             if (!x.at("decoder").is_string()) throw std::invalid_argument("stage2 decoder must be a string");
             decoder = x.at("decoder").get<std::string>();
         }
-        if (decoder != "ctc" && decoder != "slot_argmax")
-            throw std::invalid_argument("stage2 decoder must be ctc or slot_argmax");
-        s.stage2_decoder = (decoder == "slot_argmax") ? Stage2Decoder::SlotArgmax : Stage2Decoder::Ctc;
+        if (!embedding && decoder != "ctc" && decoder != "slot_argmax")
+            throw std::invalid_argument("stage2 decoder must be ctc, slot_argmax or embedding");
+        s.stage2_decoder = embedding ? Stage2Decoder::Embedding
+            : (decoder == "slot_argmax") ? Stage2Decoder::SlotArgmax : Stage2Decoder::Ctc;
         if (s.stage2_decoder == Stage2Decoder::Ctc) {
             if (!s.stage2_charset.front().empty()) throw std::invalid_argument("stage2 charset[0] must be blank");
         }
@@ -1080,8 +1114,8 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
             if (!mean.is_array() || mean.size() != 3) throw std::invalid_argument("stage2 mean must have 3 numbers");
             for (int i = 0; i < 3; ++i) ss.mean[i] = static_cast<float>(number(mean[i], -std::numeric_limits<float>::max(), std::numeric_limits<float>::max()));
         }
-        s.stage2_filter.expand = static_cast<float>(optional_number("expand", .08, 0, .5));
-        s.stage2_filter.min_gap_s = optional_number("min_gap_s", 0, 0, std::numeric_limits<double>::max());
+        s.stage2_filter.expand = static_cast<float>(optional_number("expand", embedding ? 0 : .08, 0, .5));
+        s.stage2_filter.min_gap_s = optional_number("min_gap_s", embedding ? 1 : 0, 0, embedding ? 3600 : std::numeric_limits<double>::max());
         s.stage2_filter.min_score = static_cast<float>(optional_number("min_score", 0, 0, 1));
         s.stage2_filter.max_per_track = optional_integer("max_per_track", 7, 1, 64);
         s.stage2_filter.max_crops_per_frame = optional_integer("max_crops_per_frame", 4, 1, 16);
@@ -1120,13 +1154,14 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
             if (fallback_used && reason.empty()) reason = "requested backend unavailable; using cpu fallback";
         } else s.stage2_backend = backend_->name();
         if (!s.stage2) { if (err.empty()) err = "stage2 unsupported"; return false; }
-        (void)stream;
         std::vector<uint8_t> zero(static_cast<size_t>(ss.in_w) * ss.in_h * 3);
         TensorView output;
         if (s.stage2->infer_rgb(zero.data(), ss.in_w, ss.in_h, ss.in_w * 3, &output, err) != 0) return false;
+        // Shape only for an embedding: a blank image may well give a zero vector.
+        if (embedding && !embedding_shape_ok(output, s.stage2_dim, err)) return false;
         if (output.dims.size() != 2) throw std::invalid_argument("stage2 output must be 2D after batch");
         int64_t classes = output.dims[s.stage2_layout == CtcLayout::CT ? 0 : 1];
-        if (classes != static_cast<int64_t>(s.stage2_charset.size())) {
+        if (!embedding && classes != static_cast<int64_t>(s.stage2_charset.size())) {
             err = "charset size " + std::to_string(s.stage2_charset.size()) + " != model classes " + std::to_string(classes);
             return false;
         }
@@ -1137,6 +1172,8 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
         target.stage2_decoder = s.stage2_decoder;
         target.stage2_pad_char = std::move(s.stage2_pad_char);
         target.stage2_prob_output = s.stage2_prob_output;
+        target.stage2_dim = s.stage2_dim;
+        target.stage2_l2 = s.stage2_l2;
         target.stage2_filter = std::move(s.stage2_filter);
         target.stage2_backend = s.stage2_backend;
         target.stage2_fallback_reason = reason;
@@ -1201,7 +1238,7 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
         if (json_get_str(aj, "name") != "stage2") continue;
         if (s->stage2) { err = "only one stage2 analyzer is allowed"; return nullptr; }
         auto config = aj.find("config");
-        if (config == aj.end() || !configure_stage2(*s, *config, err)) return nullptr;
+        if (config == aj.end() || !configure_stage2(*s, *config, err, Stage2Use::AddStream)) return nullptr;
     }
 
     // Analyzers: built-in names, or "plugin:<id>" for a plugin registered from
@@ -1228,7 +1265,7 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
         }
         std::unique_ptr<Analyzer> a = make_stream_analyzer(name, err);
         if (!a) return nullptr;
-        a->set_stage2_available(s->stage2 != nullptr);
+        a->set_stage2_available(s->stage2 && s->stage2_decoder != Stage2Decoder::Embedding);
         // §6.2: with tracker.enabled=false detections arrive as track_id=0
         // single-frame tracks, so an analyzer that needs a track lifecycle
         // cannot be enabled on this runtime.
@@ -1772,7 +1809,7 @@ void Runtime::op_configure_analyzer(const Json& line) {
                 for (size_t i = 0; i < s->analyzers.size(); ++i)
                     if (s->analyzer_names[i] == name) a = s->analyzers[i].get();
                 if (name == "stage2" && s->stage2) {
-                    try { ok = configure_stage2(*s, json_parse(cfg_json), err); }
+                    try { ok = configure_stage2(*s, json_parse(cfg_json), err, Stage2Use::Reconfigure); }
                     catch (const std::exception& e) { ok = false; err = e.what(); }
                 } else if (!a) {
                     ok = false;

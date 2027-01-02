@@ -102,7 +102,7 @@ std::vector<EmbeddingPick> select_embedding_crops(
     });
     std::vector<EmbeddingPick> out;
     for (const Due& d : due) {
-        if (out.size() >= static_cast<size_t>(c.max_crops_per_frame)) break;
+        if (c.max_crops_per_frame > 0 && out.size() >= static_cast<size_t>(c.max_crops_per_frame)) break;
         out.push_back(d.pick);
         st[d.pick.req.track_id].last_attempt_s = t;
     }

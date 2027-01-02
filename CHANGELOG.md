@@ -31,6 +31,12 @@ entries stay there.
   `backend.decoder.class_activation` and `backend.decoder.classes` (YOLOv8),
   `tracker.report_lost`, `backend.report_inference`. See
   [docs/extending.md](docs/extending.md).
+- A stream's `stage2` accepts `decoder: "embedding"`: one float32 vector per
+  tracked detection, in `Detection.embedding` of the frame it was computed in.
+  Such streams also set `FrameResult.monotonic_ms`. It is enabled in the local
+  configuration only; `add_stream` over MQTT refuses it. `vb.frame/1` contains
+  neither field, and `repr()` leaves the vector out. Do not log
+  `dataclasses.asdict()` of a frame.
 - The Rockchip source no longer writes RTSP credentials to stderr or into its
   error when it refuses a stream. Errors about a controlled `file://` URL no
   longer contain the path, in every source.

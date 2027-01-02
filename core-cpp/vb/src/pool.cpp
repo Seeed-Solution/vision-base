@@ -132,7 +132,8 @@ void ContextPool::apply_pending_controls(StreamState& s) {
         for (size_t i = 0; i < s.analyzers.size(); ++i)
             if (s.analyzer_names[i] == c.name) a = s.analyzers[i].get();
         if (c.name == "stage2" && s.stage2) {
-            try { c.ok = rt_->configure_stage2(s, json_parse(c.json), c.err); }
+            try { c.ok = rt_->configure_stage2(s, json_parse(c.json), c.err,
+                                                Runtime::Stage2Use::Reconfigure); }
             catch (const std::exception& e) { c.ok = false; c.err = e.what(); }
         } else if (!a) {
             c.ok = false;
@@ -215,21 +216,32 @@ void ContextPool::process(const std::shared_ptr<StreamState>& s, FrameBuf& f,
     // the ordinary analyzer chain; a failed read leaves reads empty while the
     // detection/analyzer path continues.
     std::vector<Stage2Read> stage2_reads;
+    std::vector<EmbeddingSample> embeddings;
     if (s->stage2) {
-        std::vector<Detection> candidates;
+        const bool embedding = s->stage2_decoder == Stage2Decoder::Embedding;
+        std::vector<EmbeddingCandidate> candidates;
         candidates.reserve(alive.size());
-        for (const auto& t : alive) if (t.misses == 0) {
+        for (size_t i = 0; i < alive.size(); ++i) if (alive[i].misses == 0) {
+            const Track& t = alive[i];
             Detection d = t.det;
             // Decoder coordinates are on the model canvas. Stage2 requests
             // are source-normalized, including letterbox reversal.
             float cx, cy, w, h;
             res.geom.box_to_source_norm(d.cx, d.cy, d.w, d.h, cx, cy, w, h);
             d.cx = cx; d.cy = cy; d.w = w; d.h = h; d.track_id = t.track_id;
-            candidates.push_back(d);
+            candidates.push_back({i, d});
         }
-        std::vector<CropReq> crops = stage2_select_crops(candidates, f.t_mono_s,
-                                                          s->stage2_filter,
-                                                          s->stage2_tracks);
+        std::vector<CropReq> crops;
+        std::vector<EmbeddingPick> picks;
+        if (embedding) {
+            picks = select_embedding_crops(candidates, f.t_mono_s, s->stage2_filter, f,
+                                           s->stage2_tracks);
+        } else {
+            std::vector<Detection> dets;
+            for (const auto& c : candidates) dets.push_back(c.det);
+            crops = stage2_select_crops(dets, f.t_mono_s, s->stage2_filter, s->stage2_tracks);
+        }
+        const bool requested = !crops.empty() || !picks.empty();
         std::vector<TensorView> outs(crops.size());
         std::string s2err;
         double stage2_start = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -237,7 +249,7 @@ void ContextPool::process(const std::shared_ptr<StreamState>& s, FrameBuf& f,
         const FrameBuf* s2_frame = &f;
         FrameBuf host_copy;
         std::vector<uint8_t> host_rgb;
-        if (!crops.empty() && s->stage2_backend == "cpu" && f.mem != Mem::Host) {
+        if (requested && s->stage2_backend == "cpu" && f.mem != Mem::Host) {
             int rw = 0, rh = 0;
             std::string copy_err;
             const int source_w = f.full_w > 0 ? f.full_w : f.w;
@@ -259,7 +271,11 @@ void ContextPool::process(const std::shared_ptr<StreamState>& s, FrameBuf& f,
                 s2_frame = &host_copy;
             }
         }
-        if (!crops.empty() && s->stage2->infer_crops(*s2_frame, crops.data(), crops.size(), outs.data(), s2err) == 0) {
+        if (embedding) {
+            stage2_failed = !run_embedding_crops(*s->stage2, *s2_frame, picks, s->stage2_dim,
+                                                 s->stage2_l2, f.t_mono_s, s->stage2_tracks,
+                                                 embeddings);
+        } else if (!crops.empty() && s->stage2->infer_crops(*s2_frame, crops.data(), crops.size(), outs.data(), s2err) == 0) {
             stage2_reads.reserve(crops.size());
             for (size_t i = 0; i < crops.size(); ++i) {
                 float mean = -1, minc = -1;
@@ -277,7 +293,7 @@ void ContextPool::process(const std::shared_ptr<StreamState>& s, FrameBuf& f,
         } else if (!crops.empty()) {
             stage2_failed = true;
         }
-        if (!crops.empty()) {
+        if (requested) {
             double stage2_end = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             s->metrics.record_stage2(static_cast<float>((stage2_end - stage2_start) * 1000), stage2_failed);
             if (stage2_failed) stage2_reads.clear();
@@ -331,7 +347,7 @@ void ContextPool::process(const std::shared_ptr<StreamState>& s, FrameBuf& f,
     if (dedup_after > dedup_before) s->metrics.add_text_vote_dedup(dedup_after - dedup_before);
 
     std::string enc_err;
-    if (!encode_frame_record(*s, f, res, alive, attrs, total_attrs, enc_err)) {
+    if (!encode_frame_record(*s, f, res, alive, attrs, total_attrs, embeddings, enc_err)) {
         // §6.3: kpt_per_det/attr_per_det are u8 fields. A count above 255
         // cannot be encoded truthfully, and sending the full payload with the
         // clamped count would desynchronise the receiver on the next record,
@@ -453,7 +469,9 @@ bool ContextPool::encode_frame_record(StreamState& s, const FrameBuf& f,
                                       const DetectionResult& res,
                                       const std::vector<Track>& alive,
                                       const std::vector<float>& attrs,
-                                      size_t attr_total, std::string& err) {
+                                      size_t attr_total,
+                                      const std::vector<EmbeddingSample>& embeddings,
+                                      std::string& err) {
     const std::vector<size_t> slots = record_slots(alive, rt_->cfg_.report_lost);
     // Per-detection counts are u8 in VBR1; refuse rather than emit a record
     // whose declared and actual lengths disagree (B: record-boundary break).
@@ -509,6 +527,13 @@ bool ContextPool::encode_frame_record(StreamState& s, const FrameBuf& f,
         for (size_t a = 0; a < attr_total; ++a) r.attrs.push_back(attrs[i * attr_total + a]);
     }
     r.attr_per_det = static_cast<uint8_t>(attr_total);
+    if (s.stage2 && s.stage2_decoder == Stage2Decoder::Embedding) {
+        r.monotonic_ms = f.t_mono_s * 1000.0;
+        r.embedding_dim = s.stage2_dim;
+        for (const auto& e : embeddings)
+            if (slots[e.alive_index] != kNoSlot)
+                r.embeddings.push_back({slots[e.alive_index], e.values});
+    }
     std::vector<uint8_t> rec;
     // The encoder refuses a record whose vectors disagree with the declared
     // per-detection counts; report why instead of dropping the frame silently.

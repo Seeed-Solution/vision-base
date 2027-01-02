@@ -256,6 +256,8 @@ struct StreamState {
     Stage2Decoder stage2_decoder = Stage2Decoder::Ctc;
     std::string stage2_pad_char;
     bool stage2_prob_output = false;
+    int stage2_dim = 0;      // embedding only
+    bool stage2_l2 = true;   // embedding only
     Stage2FilterConfig stage2_filter;
     std::map<uint32_t, Stage2TrackState> stage2_tracks;
     StreamMetrics metrics;
@@ -387,7 +389,8 @@ private:
                        std::optional<FrameBuf> first = std::nullopt);
     void stats_thread();
     void image_thread();
-    bool configure_stage2(StreamState& s, const Json& config, std::string& err, bool stream = true);
+    enum class Stage2Use { Image, AddStream, Reconfigure };
+    bool configure_stage2(StreamState& s, const Json& config, std::string& err, Stage2Use use);
 
     std::unique_ptr<Backend> backend_;
     RuntimeConfig cfg_;
