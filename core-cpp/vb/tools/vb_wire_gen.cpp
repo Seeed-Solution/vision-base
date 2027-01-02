@@ -1,4 +1,4 @@
-// tools/vb_wire_gen.cpp: regenerate contracts/fixtures/vb/wire_case{1,2,3}.bin
+// tools/vb_wire_gen.cpp: regenerate contracts/fixtures/vb/wire_case{1,2,3,4}.bin
 // from the .json fixtures (spec BASE-1 §8 M1.4).
 //
 // Usage: vb_wire_gen <fixture.json> <out.bin> [...]

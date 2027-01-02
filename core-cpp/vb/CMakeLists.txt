@@ -34,6 +34,7 @@ add_library(vb_algo STATIC
     src/post/decoder.cpp
     src/post/ctc_greedy.cpp
     src/post/slot_argmax.cpp
+    src/post/embedding.cpp
     src/text_match.cpp
     src/analyzers/motion_util.cpp
     src/analyzers/dwell.cpp
@@ -392,6 +393,9 @@ if(VB_TESTS)
     add_executable(test_stage2 tests/test_stage2.cpp)
     target_link_libraries(test_stage2 PRIVATE vb_core)
     add_test(NAME stage2 COMMAND test_stage2)
+    add_executable(test_stage2_embedding tests/test_stage2_embedding.cpp)
+    target_link_libraries(test_stage2_embedding PRIVATE vb_core)
+    add_test(NAME stage2_embedding COMMAND test_stage2_embedding)
     add_executable(test_slot_argmax tests/test_slot_argmax.cpp)
     target_link_libraries(test_slot_argmax PRIVATE vb_core)
     add_test(NAME slot_argmax COMMAND test_slot_argmax)

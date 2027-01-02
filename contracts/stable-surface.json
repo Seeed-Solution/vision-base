@@ -291,6 +291,10 @@
      "default": "required",
      "type": "float"
     },
+    "embedding": {
+     "default": "b''",
+     "type": "bytes"
+    },
     "h": {
      "default": "required",
      "type": "float"
@@ -354,6 +358,10 @@
     "inference_ms": {
      "default": "required",
      "type": "float"
+    },
+    "monotonic_ms": {
+     "default": "None",
+     "type": "float | None"
     },
     "queue_delay_ms": {
      "default": "required",

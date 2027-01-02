@@ -9,9 +9,9 @@ Reference implementations: C++ `core-cpp/vb/src/wire.cpp`
 (`vb::wire_encode_*`), Python `core-py/vision_base/wire.py` (`decode_result`,
 `decode_event`, `decode_snapshot`, `decode_header`).
 
-Consistency fixtures: `contracts/fixtures/vb/wire_case{1,2,3}.{json,bin}`
+Consistency fixtures: `contracts/fixtures/vb/wire_case{1,2,3,4}.{json,bin}`
 (case1: 0 detections; case2: 3 detections, no keypoints, 2 attrs per detection;
-case3: 2 detections × 17 keypoints) and
+case3: 2 detections × 17 keypoints; case4: extension tail with 2 embeddings) and
 `contracts/fixtures/vb/wire_tensor_case1.{json,bin}` (VBT1 dev-mode frame).
 The C++ encoder must reproduce the `.bin`
 byte-for-byte from the `.json`; the Python decoder must produce objects equal
@@ -34,7 +34,7 @@ to the `.json` (float tolerance ≤ 1e-6). Truncated records raise `WireError`.
 | 60 | f32 | inference_ms (preprocess + inference + postprocess; the inference call alone with `backend.report_inference: "accelerator"`) |
 | 64 | f32 | queue_delay_ms (inference start − capture) |
 | 68 | u8 | attr_per_det (total analyzer attrs) |
-| 69 | u8 | reserved = 0 |
+| 69 | u8 | flags: bit 0 = extension tail follows; others reserved = 0 |
 | 70 | u16 | reserved = 0 |
 | 72 | n_det × {f32 cx, cy, w, h, score; i32 class_id; u32 track_id} | 28 bytes each, model-canvas normalized |
 | … | n_det × kpt_per_det × {f32 x, y, conf} | 12 bytes per keypoint |
@@ -42,6 +42,32 @@ to the `.json` (float tolerance ≤ 1e-6). Truncated records raise `WireError`.
 
 The detection array is stored in full first, then all keypoints, then all attrs
 (absolute offset 72 is the start of the detection array).
+
+`body_len` is at most 16 MiB (16,777,216). The encoder refuses a larger record
+and `RuntimeClient` disconnects when a header declares one.
+
+### Extension tail
+
+Present when `flags` bit 0 is set, directly after the attrs. Streams with a
+`stage2` `decoder: "embedding"` send it on every frame; all other streams keep
+`flags = 0` and the layout above.
+
+| offset in tail | type | field |
+|---|---|---|
+| 0 | f64 | monotonic_ms (capture time on `CLOCK_MONOTONIC`; finite, ≥ 0) |
+| 8 | u16 | n (embeddings in this frame, 0 to min(n_det, 16)) |
+| 10 | u16 | dim (1–2048, also when n = 0) |
+| 12 | n × {u16 det_index, u16 reserved = 0, dim × f32} | 4 + 4·dim bytes each |
+
+- `det_index` is the position in the detection array of this record; each occurs
+  at most once. An embedding was computed from that detection in this frame. A
+  detection without one only means that this frame has no valid embedding for it:
+  the reader cannot tell "not scheduled" from "tried and failed". Embeddings from
+  earlier frames are never sent again.
+- The tail has no alignment guarantee. Read it field by field.
+- `monotonic_ms` compares with `time.monotonic() * 1000` only on the same host and
+  in the same time namespace.
+- A reader that sees any other flag bit must skip everything after the attrs.
 
 ## VBE1 — event (native → Python)
 

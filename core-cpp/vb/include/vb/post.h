@@ -26,7 +26,7 @@ void yolox_decode(const float* out, int n_anchors, int n_cls, int model_w,
                   int model_h, float score, std::vector<Detection>& dets);
 
 enum class CtcLayout : uint8_t { CT = 0, TC = 1 };
-enum class Stage2Decoder : uint8_t { Ctc = 0, SlotArgmax = 1 };
+enum class Stage2Decoder : uint8_t { Ctc = 0, SlotArgmax = 1, Embedding = 2 };
 
 std::string ctc_greedy(const TensorView& logits, CtcLayout layout,
                        const std::vector<std::string>& charset,
@@ -40,5 +40,13 @@ std::string slot_argmax(const TensorView& scores, CtcLayout layout,
                         const std::vector<std::string>& charset,
                         const std::string& pad_char, bool prob_output,
                         float* mean_conf, float* min_char_conf);
+
+// Shape and type only: float32 [1, dim] or [dim, 1]. Used by the start-up trial.
+bool embedding_shape_ok(const TensorView& out, int dim, std::string& err);
+
+// Shape, then values. l2 writes a unit vector and refuses norms below 1e-8;
+// otherwise finite values are copied unchanged, a zero vector included.
+bool embedding_from(const TensorView& out, int dim, bool l2, std::vector<float>& vec,
+                    std::string& err);
 
 }  // namespace vb

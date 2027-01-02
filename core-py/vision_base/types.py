@@ -30,6 +30,9 @@ class Detection:
     track_id: int  # 0 = unassociated
     keypoints: tuple[float, ...] = ()  # flat x, y, conf × K; model-canvas normalized
     attrs: tuple[float, ...] = ()  # order matches Hello.attr_names
+    # Little-endian float32 vector computed from this detection in this frame;
+    # empty when the frame has none. Left out of repr so that it is not logged.
+    embedding: bytes = field(default=b"", repr=False)
 
 
 @dataclass(slots=True)
@@ -41,6 +44,9 @@ class FrameResult:
     detections: list[Detection]
     inference_ms: float
     queue_delay_ms: float
+    # Capture time as time.monotonic() * 1000 on this host; None unless the
+    # stream computes embeddings.
+    monotonic_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

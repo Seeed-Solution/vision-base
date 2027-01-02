@@ -248,6 +248,17 @@ void test_box_inverse_uses_double() {
     CHECK(x0 != num6(f_x0));      // and visibly not the float32 one
 }
 
+// vb.frame/1 is a fixed list of keys: the extension tail stays internal.
+void test_extension_is_not_published() {
+    vb::WireFrameRec r = geom_frame();
+    r.dets.push_back(det(0.5f, 0.5f, 0.1f, 0.1f));
+    const Json plain = vb::frame_json("d", "s", r);
+    r.monotonic_ms = 1234.5;
+    r.embedding_dim = 2;
+    r.embeddings.push_back({0, {0.6f, 0.8f}});
+    CHECK(vb::frame_json("d", "s", r) == plain);
+}
+
 // ---- §6.10.2 rule 3: box/keypoint coordinates are clipped to [0, 1] ----
 
 void test_coordinates_clipped() {
@@ -846,6 +857,7 @@ int main() {
     test_event_fields_recursive_rounding();
     test_ts_ms_half_to_even();
     test_box_inverse_uses_double();
+    test_extension_is_not_published();
     test_coordinates_clipped();
     test_mqtt_framing();
     test_jsonl_records_not_interleaved();
